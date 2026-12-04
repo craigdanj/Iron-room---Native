@@ -1,0 +1,9 @@
+/Users/craigjohnson/projects/Iron-room---Native/target/release/build/accesskit_winit/548f015502f53461/out/accesskit_winit-548f015502f53461.d: /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/lib.rs /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/mod.rs /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/macos.rs
+
+/Users/craigjohnson/projects/Iron-room---Native/target/release/build/accesskit_winit/548f015502f53461/out/libaccesskit_winit-548f015502f53461.rlib: /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/lib.rs /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/mod.rs /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/macos.rs
+
+/Users/craigjohnson/projects/Iron-room---Native/target/release/build/accesskit_winit/548f015502f53461/out/libaccesskit_winit-548f015502f53461.rmeta: /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/lib.rs /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/mod.rs /Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/macos.rs
+
+/Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/lib.rs:
+/Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/mod.rs:
+/Users/craigjohnson/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/accesskit_winit-0.34.2/src/platform_impl/macos.rs:

@@ -5,7 +5,16 @@ use crate::{
     Result,
 };
 use base64::Engine as _;
-use eframe::egui::{self, Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
+use crug::{
+    paint::{alpha, glow_line, mix, shade},
+    skin::{DisplayLook, Interaction, PadKind, PadLook, SurfaceKind},
+    Accent, CompressorCurve, Icon, IconButton, Knob, LevelFader, Meter, Module, NumberBox,
+    PillButton, PresetAction, PresetBar, Segmented, Selector, Switch, ToggleChip,
+};
+use eframe::egui::{
+    self, Align, Align2, Color32, FontId, Layout, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    StrokeKind, UiBuilder, Vec2,
+};
 use soniclaw_device::{event_channel, OutputHost, Telemetry};
 use std::{
     path::PathBuf,
@@ -18,8 +27,87 @@ use std::{
 
 const ORANGE: Color32 = Color32::from_rgb(244, 137, 77);
 const TEAL: Color32 = Color32::from_rgb(92, 195, 177);
-const MUTED: Color32 = Color32::from_rgb(148, 153, 160);
-const PANEL: Color32 = Color32::from_rgb(28, 31, 36);
+const YELLOW: Color32 = Color32::from_rgb(240, 210, 80);
+/// One accent per mixer channel, used by pads, the editor grid and strip name plates.
+const CHANNEL_COLORS: [Color32; CHANNELS] = [
+    ORANGE,                           // kick
+    YELLOW,                           // snare
+    TEAL,                             // hi-hat
+    Color32::from_rgb(164, 104, 255), // rack tom
+    Color32::from_rgb(206, 128, 255), // floor tom
+    Color32::from_rgb(104, 140, 255), // crash L
+    Color32::from_rgb(120, 180, 255), // crash R
+    Color32::from_rgb(90, 220, 150),  // ride
+    Color32::from_rgb(236, 120, 226), // china
+    Color32::from_rgb(110, 214, 240), // splash
+    Color32::from_rgb(255, 112, 92),  // cowbell
+];
+const SNAPS: [f64; 3] = [1., 0.5, 1. / 3.];
+const SIGNATURES: [&str; 9] = [
+    "4/4", "3/4", "5/4", "5/8", "6/8", "7/8", "9/8", "11/8", "12/8",
+];
+
+/// The Iron Room look: crug's skeuomorphic skin on a graphite palette with
+/// Iron Room's copper accent.
+fn iron_theme() -> crug::Theme {
+    let mut palette = crug::Palette::graphite();
+    palette.background = Color32::from_rgb(21, 22, 25);
+    palette.accent = ORANGE;
+    palette.accents = [ORANGE, TEAL, Accent::VIOLET, YELLOW];
+    let typography = crug::Typography {
+        heading_size: 15.,
+        ..Default::default()
+    };
+    crug::Theme::skeuomorphic()
+        .with_palette(palette)
+        .with_typography(typography)
+}
+fn to_db(gain: f32) -> f32 {
+    if gain <= 0.001 {
+        -60.
+    } else {
+        (20. * gain.log10()).max(-60.)
+    }
+}
+fn from_db(db: f32) -> f32 {
+    if db <= -59.9 {
+        0.
+    } else {
+        10f32.powf(db / 20.)
+    }
+}
+fn peak_db(peak: f32) -> f32 {
+    if peak <= 0. {
+        -120.
+    } else {
+        20. * peak.log10()
+    }
+}
+fn percent(v: f32) -> String {
+    format!("{:.0}%", v * 100.)
+}
+fn decibels(v: f32) -> String {
+    format!("{v:+.1} dB")
+}
+fn pan_text(v: f32) -> String {
+    if v.abs() < 0.01 {
+        "C".into()
+    } else if v < 0. {
+        format!("L{:.0}", -v * 100.)
+    } else {
+        format!("R{:.0}", v * 100.)
+    }
+}
+fn milliseconds(v: f32) -> String {
+    if v >= 100. {
+        format!("{v:.0} ms")
+    } else {
+        format!("{v:.1} ms")
+    }
+}
+fn panel_frame(fill: Color32, margin: Margin) -> egui::Frame {
+    egui::Frame::new().fill(fill).inner_margin(margin)
+}
 const KIT_NAMES: [&str; 5] = [
     "Studio birch",
     "Dry birch",
@@ -90,6 +178,8 @@ pub struct IronRoom {
     playing_after_prepare: bool,
     ui_smoke: Option<PathBuf>,
     smoke_frames: u32,
+    theme: crug::Theme,
+    flash: [f32; LANES],
 }
 impl IronRoom {
     pub fn new(
@@ -99,17 +189,23 @@ impl IronRoom {
         no_audio: bool,
         ui_smoke: Option<PathBuf>,
     ) -> Self {
-        let mut style = (*cc.egui_ctx.style_of(egui::Theme::Dark)).clone();
-        style.visuals = egui::Visuals::dark();
-        style.visuals.panel_fill = Color32::from_rgb(20, 22, 26);
-        style.visuals.window_fill = PANEL;
-        style.visuals.selection.bg_fill = Color32::from_rgb(124, 65, 38);
-        style.visuals.selection.stroke = Stroke::new(1., ORANGE);
-        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(41, 45, 51);
-        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(60, 64, 71);
-        style.visuals.widgets.active.bg_fill = Color32::from_rgb(110, 65, 42);
-        style.spacing.item_spacing = Vec2::new(8., 7.);
+        let theme = iron_theme();
         cc.egui_ctx.set_theme(egui::Theme::Dark);
+        crug::set_theme(&cc.egui_ctx, theme.clone());
+        theme.apply_to_egui(&cc.egui_ctx);
+        // Native egui controls (text fields, menus, the settings window) pick up the palette.
+        let pal = &theme.palette;
+        let mut style = (*cc.egui_ctx.style_of(egui::Theme::Dark)).clone();
+        style.spacing.item_spacing = Vec2::new(8., 7.);
+        style.spacing.button_padding = Vec2::new(10., 5.);
+        style.visuals.widgets.inactive.bg_fill = pal.module;
+        style.visuals.widgets.inactive.weak_bg_fill = pal.module;
+        style.visuals.widgets.hovered.weak_bg_fill = shade(pal.module, 0.12);
+        style.visuals.widgets.active.weak_bg_fill = shade(pal.module, 0.2);
+        style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., alpha(pal.text, 0.06));
+        style.visuals.window_corner_radius = 14.into();
+        style.visuals.menu_corner_radius = 8.into();
+        style.visuals.text_edit_bg_color = Some(pal.well);
         cc.egui_ctx.set_style_of(egui::Theme::Dark, style);
         let autosave = data_dir().join("autosave.ironroom-s");
         let mut app = Self {
@@ -153,6 +249,8 @@ impl IronRoom {
             playing_after_prepare: false,
             ui_smoke,
             smoke_frames: 0,
+            theme,
+            flash: [0.; LANES],
         };
         if no_audio {
             app.status = "Offline editing · WAV and MIDI export available".into();
@@ -262,6 +360,9 @@ impl IronRoom {
             self.master_peak = f32::from_bits(audio.control.shared.peak.load(Ordering::Relaxed))
                 .max(self.master_peak * 0.9);
         }
+        for f in &mut self.flash {
+            *f *= 0.82;
+        }
         let mut recorded = Vec::new();
         if let Some(audio) = &mut self.audio {
             while let Ok(hit) = audio.control.recorded.pop() {
@@ -332,10 +433,14 @@ impl IronRoom {
         }
     }
     fn audition(&mut self, lane: usize, soft: bool) {
+        self.trigger(lane, if soft { 55 } else { 108 });
+    }
+    fn trigger(&mut self, lane: usize, velocity: u8) {
         self.selected_lane = lane;
         self.selected_channel = self.content.channel_index(lane);
+        self.flash[lane] = f32::from(velocity) / 127.;
         if let Some(audio) = &mut self.audio {
-            if !audio.control.trigger(lane, if soft { 55 } else { 108 }) {
+            if !audio.control.trigger(lane, velocity) {
                 self.status = "Audition queue full".into();
             }
         }
@@ -508,30 +613,76 @@ impl IronRoom {
         });
         self.import = Some(rx);
     }
+    fn playing(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|a| a.control.shared.running.load(Ordering::Relaxed))
+    }
+    fn recording(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(|a| a.control.shared.record.load(Ordering::Relaxed))
+    }
     fn header(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme.clone();
         ui.horizontal(|ui| {
-            ui.label(RichText::new("IRON ROOM").size(26.).strong().color(ORANGE));
-            ui.label(RichText::new("ACOUSTIC DRUM STUDIO").size(10.).color(MUTED));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Audio / MIDI").clicked() {
+            ui.set_height(40.);
+            ui.add_space(6.);
+            let font = theme.typography.heading(1.5);
+            let pos = ui.cursor().left_center();
+            let r = ui
+                .painter()
+                .text(pos, Align2::LEFT_CENTER, "IRON ROOM", font.clone(), ORANGE);
+            ui.painter().text(
+                pos + Vec2::new(0.6, 0.),
+                Align2::LEFT_CENTER,
+                "IRON ROOM",
+                font,
+                ORANGE,
+            );
+            ui.add_space(r.width() + 12.);
+            ui.vertical(|ui| {
+                ui.add_space(14.);
+                crug::caption(ui, "ACOUSTIC DRUM STUDIO");
+            });
+            ui.add_space(26.);
+            let name = self
+                .project_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .map_or("Untitled session".to_string(), |s| {
+                    s.to_string_lossy().to_string()
+                });
+            match PresetBar::new(&name).width(300.).arrows(false).show(ui) {
+                Some(PresetAction::Save) => self.save(false),
+                Some(PresetAction::Load | PresetAction::Browse) => self.open(None),
+                _ => {}
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(4.);
+                if ui
+                    .add(
+                        IconButton::new(Icon::Gear)
+                            .ghost()
+                            .diameter(30.)
+                            .tooltip("Audio / MIDI / Recovery"),
+                    )
+                    .clicked()
+                {
                     self.settings = true;
                 }
-                if ui.button("Export MIDI").clicked() {
+                ui.add_space(4.);
+                if ui.add(PillButton::new("EXPORT MIDI")).clicked() {
                     self.export(false);
                 }
-                if ui.button("Export WAV").clicked() {
+                if ui.add(PillButton::new("EXPORT WAV")).clicked() {
                     self.export(true);
                 }
-                if ui.button("Save as").clicked() {
+                ui.add_space(6.);
+                if ui.add(PillButton::new("SAVE AS")).clicked() {
                     self.save(true);
                 }
-                if ui.button("Save").clicked() {
-                    self.save(false);
-                }
-                if ui.button("Open").clicked() {
-                    self.open(None);
-                }
-                if ui.button("New").clicked() {
+                if ui.add(PillButton::new("NEW")).clicked() {
                     self.checkpoint();
                     self.project = Project::factory(&self.content);
                     self.project.patterns[0].events.clear();
@@ -540,200 +691,329 @@ impl IronRoom {
                 }
             });
         });
-        ui.add_space(5.);
-        ui.horizontal(|ui| {
-            let playing = self
-                .audio
-                .as_ref()
-                .is_some_and(|a| a.control.shared.running.load(Ordering::Relaxed));
-            if ui
-                .add_sized(
-                    [88., 34.],
-                    egui::Button::new(if playing { "■  STOP" } else { "▶  PLAY" }).fill(
-                        if playing {
-                            Color32::from_rgb(90, 47, 32)
-                        } else {
-                            Color32::from_rgb(49, 90, 78)
-                        },
-                    ),
-                )
-                .clicked()
-            {
-                self.play_stop();
-            }
-            let mut recording = self
-                .audio
-                .as_ref()
-                .is_some_and(|a| a.control.shared.record.load(Ordering::Relaxed));
-            if ui
-                .toggle_value(
-                    &mut recording,
-                    RichText::new("● REC").color(Color32::from_rgb(230, 102, 97)),
-                )
-                .changed()
-            {
-                if let Some(a) = &self.audio {
-                    a.control.shared.record.store(recording, Ordering::Relaxed);
-                }
-            }
-            ui.label("BPM");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.project.bpm)
-                        .range(30. ..=300.)
-                        .speed(0.2),
-                )
-                .changed()
-            {
-                self.changed();
-            }
-            if ui.checkbox(&mut self.project.looping, "Loop").changed() {
-                self.changed();
-            }
-            if ui
-                .selectable_value(&mut self.project.song_mode, false, "Pattern")
-                .changed()
-            {
-                self.changed();
-            }
-            if ui
-                .selectable_value(&mut self.project.song_mode, true, "Song")
-                .changed()
-            {
-                self.changed();
-            }
-            ui.separator();
-            ui.label("Swing");
-            if ui
-                .add(egui::Slider::new(&mut self.project.swing, 0. ..=0.65).show_value(false))
-                .changed()
-            {
-                self.changed();
-            }
-            ui.label(format!("{}%", (self.project.swing * 100.) as u32));
-            ui.label("Feel");
-            if ui
-                .add(
-                    egui::DragValue::new(&mut self.project.humanize)
-                        .range(0. ..=30.)
-                        .suffix(" ms"),
-                )
-                .changed()
-            {
-                self.changed();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(!self.undo.is_empty(), egui::Button::new("↶"))
-                .clicked()
-            {
-                self.undo(false);
-            }
-            if ui
-                .add_enabled(!self.redo.is_empty(), egui::Button::new("↷"))
-                .clicked()
-            {
-                self.undo(true);
-            }
-            if self.sound_dirty
-                && ui
-                    .add(
-                        egui::Button::new("Apply sound edits").fill(Color32::from_rgb(104, 60, 34)),
-                    )
-                    .clicked()
-            {
-                if self.no_audio {
-                    self.sound_dirty = false;
-                } else {
-                    self.prepare_sound();
-                }
-            }
+        ui.add_space(10.);
+        Module::new("")
+            .id_salt("transport")
+            .radius(18.)
+            .margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.;
+                    let playing = self.playing();
+                    if ui
+                        .add(IconButton::new(Icon::Stop).diameter(34.).tooltip("Stop"))
+                        .clicked()
+                        && playing
+                    {
+                        self.play_stop();
+                    }
+                    let mut play = playing;
+                    if ui
+                        .add(
+                            IconButton::toggle(&mut play, Icon::Play)
+                                .diameter(42.)
+                                .accent(Accent::GREEN)
+                                .tooltip("Play / stop (Space)"),
+                        )
+                        .changed()
+                    {
+                        self.play_stop();
+                    }
+                    let mut recording = self.recording();
+                    if ui
+                        .add(
+                            IconButton::toggle(&mut recording, Icon::Record)
+                                .diameter(34.)
+                                .accent(Accent::RED)
+                                .tooltip("Overdub MIDI input"),
+                        )
+                        .changed()
+                    {
+                        if let Some(a) = &self.audio {
+                            a.control.shared.record.store(recording, Ordering::Relaxed);
+                        }
+                    }
+                    if ui
+                        .add(
+                            IconButton::toggle(&mut self.project.looping, Icon::Loop)
+                                .diameter(34.)
+                                .accent(ORANGE)
+                                .tooltip("Loop"),
+                        )
+                        .changed()
+                    {
+                        self.changed();
+                    }
+                    self.position_display(ui, recording);
+                    let mut bpm = self.project.bpm as f32;
+                    if ui
+                        .add(
+                            NumberBox::new(&mut bpm, 30.0..=300.0)
+                                .label("BPM")
+                                .decimals(1)
+                                .speed(0.2)
+                                .width(110.),
+                        )
+                        .changed()
+                    {
+                        self.project.bpm = f64::from(bpm);
+                        self.changed();
+                    }
+                    let mut mode = usize::from(self.project.song_mode);
+                    if ui
+                        .add(Segmented::new(&mut mode, &["PATTERN", "SONG"]).height(30.))
+                        .changed()
+                    {
+                        self.project.song_mode = mode == 1;
+                        self.changed();
+                    }
+                    ui.add_space(6.);
+                    let mut swing = self.project.swing as f32;
+                    if ui
+                        .add(
+                            Knob::new(&mut swing, 0.0..=0.65)
+                                .diameter(30.)
+                                .arc(true)
+                                .label("SWING")
+                                .default_value(0.)
+                                .formatter(percent),
+                        )
+                        .changed()
+                    {
+                        self.project.swing = f64::from(swing);
+                        self.changed();
+                    }
+                    let mut feel = self.project.humanize as f32;
+                    if ui
+                        .add(
+                            Knob::new(&mut feel, 0.0..=30.0)
+                                .diameter(30.)
+                                .arc(true)
+                                .label("FEEL")
+                                .default_value(0.)
+                                .formatter(milliseconds),
+                        )
+                        .changed()
+                    {
+                        self.project.humanize = f64::from(feel);
+                        self.changed();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!self.redo.is_empty(), PillButton::new("REDO"))
+                            .clicked()
+                        {
+                            self.undo(true);
+                        }
+                        if ui
+                            .add_enabled(!self.undo.is_empty(), PillButton::new("UNDO"))
+                            .clicked()
+                        {
+                            self.undo(false);
+                        }
+                        if self.sound_dirty {
+                            ui.add_space(6.);
+                            if ui
+                                .add(PillButton::new("APPLY SOUND EDITS").accent(ORANGE))
+                                .on_hover_text("Rebuild EQ, compression, tuning and decay")
+                                .clicked()
+                            {
+                                self.apply_sound();
+                            }
+                            ui.add(crug::Led::new(1.).color(ORANGE));
+                        }
+                    });
+                });
+            });
+        ui.add_space(4.);
+    }
+    fn apply_sound(&mut self) {
+        if self.no_audio {
+            self.sound_dirty = false;
+        } else {
+            self.prepare_sound();
+        }
+    }
+    /// Backlit `bar.step` readout of the playhead.
+    fn position_display(&self, ui: &mut egui::Ui, recording: bool) {
+        let theme = &self.theme;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(150., 42.), Sense::hover());
+        let tint = if recording {
+            Accent::RED
+        } else {
+            theme.palette.accent
+        };
+        theme.skin.display(
+            ui.painter(),
+            &DisplayLook {
+                rect: r,
+                radius: 8.,
+                tint,
+                lit: true,
+                state: Interaction::idle(),
+            },
+            &theme.palette,
+        );
+        let pattern = self.project.pattern();
+        let per_bar = (pattern.length() / f64::from(pattern.bars.max(1))).max(1.);
+        let mut position = self.audio.as_ref().map_or(0., |a| {
+            f64::from_bits(a.control.shared.position.load(Ordering::Relaxed))
         });
-        ui.add_space(3.);
+        if !self.project.song_mode {
+            position %= pattern.length().max(1.);
+        }
+        let bar = (position / per_bar).floor() as u32 + 1;
+        let step = (position % per_bar).floor() as u32 + 1;
+        ui.painter().text(
+            r.center() + Vec2::new(0., -3.),
+            Align2::CENTER_CENTER,
+            format!("{bar:03}.{step:02}"),
+            FontId::monospace(18.),
+            mix(tint, Color32::WHITE, 0.35),
+        );
     }
     fn browser(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("GROOVE LIBRARY").color(ORANGE).strong());
-        ui.small("2,375 original patterns");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Search grooves…")
-                .desired_width(f32::INFINITY),
-        );
-        let mut families: Vec<_> = self
-            .content
-            .library
-            .grooves
-            .iter()
-            .map(|g| g.family.as_str())
-            .collect();
-        families.sort();
-        families.dedup();
-        egui::ComboBox::from_id_salt("family")
-            .selected_text(&self.family)
-            .width(205.)
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.family, "All styles".into(), "All styles");
-                for f in families {
-                    ui.selectable_value(&mut self.family, f.into(), f);
-                }
-            });
-        let query = self.query.to_lowercase();
-        let filtered: Vec<usize> = self
-            .content
-            .library
-            .grooves
-            .iter()
-            .enumerate()
-            .filter(|(_, g)| {
-                (self.family == "All styles" || g.family == self.family)
-                    && (query.is_empty()
-                        || format!("{} {} {} {}", g.name, g.family, g.feel, g.signature)
-                            .to_lowercase()
-                            .contains(&query))
+        let pal = self.theme.palette.clone();
+        let avail = ui.available_size();
+        Module::new("GROOVES")
+            .id_salt("grooves")
+            .radius(18.)
+            .margin(Margin {
+                left: 14,
+                right: 14,
+                top: 10,
+                bottom: 12,
             })
-            .map(|(i, _)| i)
-            .collect();
-        ui.small(format!("{} results", filtered.len()));
-        let height = (ui.available_height() - 90.).max(80.);
-        egui::ScrollArea::vertical().max_height(height).show_rows(
-            ui,
-            39.,
-            filtered.len(),
-            |ui, rows| {
-                for row in rows {
-                    let i = filtered[row];
-                    let g = &self.content.library.grooves[i];
-                    let label = format!(
-                        "{}\n{} · {} · {} bars",
-                        g.name, g.family, g.signature, g.bars
-                    );
-                    let r = ui.add_sized(
-                        [ui.available_width(), 37.],
-                        egui::Button::new(label).selected(self.groove == Some(i)),
-                    );
-                    if r.clicked() {
-                        self.groove = Some(i);
-                    }
-                    if r.double_clicked() {
+            .min_size(avail)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.;
+                crug::caption(ui, "2,375 ORIGINAL PATTERNS");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.query)
+                        .hint_text("Search grooves…")
+                        .margin(Vec2::new(10., 6.))
+                        .desired_width(f32::INFINITY),
+                );
+                let mut families: Vec<&str> = self
+                    .content
+                    .library
+                    .grooves
+                    .iter()
+                    .map(|g| g.family.as_str())
+                    .collect();
+                families.sort();
+                families.dedup();
+                families.insert(0, "All styles");
+                let mut index = families.iter().position(|f| *f == self.family).unwrap_or(0);
+                if ui
+                    .add(
+                        Selector::new(&mut index, &families)
+                            .caption("STYLE")
+                            .size(Vec2::new(ui.available_width(), 58.)),
+                    )
+                    .changed()
+                {
+                    self.family = families[index].to_string();
+                }
+                let query = self.query.to_lowercase();
+                let filtered: Vec<usize> = self
+                    .content
+                    .library
+                    .grooves
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, g)| {
+                        (self.family == "All styles" || g.family == self.family)
+                            && (query.is_empty()
+                                || format!("{} {} {} {}", g.name, g.family, g.feel, g.signature)
+                                    .to_lowercase()
+                                    .contains(&query))
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                crug::caption(ui, &format!("{} RESULTS", filtered.len()));
+                let height = (ui.available_height() - 66.).max(80.);
+                let (well, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+                crug::paint_surface(ui, well, 10., SurfaceKind::Well);
+                let mut list = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(well.shrink2(Vec2::new(5., 6.)))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                list.spacing_mut().item_spacing.y = 2.;
+                egui::ScrollArea::vertical()
+                    .id_salt("groove-list")
+                    .auto_shrink(false)
+                    .show_rows(&mut list, 38., filtered.len(), |ui, rows| {
+                        for row in rows {
+                            let i = filtered[row];
+                            let g = &self.content.library.grooves[i];
+                            let (r, response) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), 38.),
+                                Sense::click(),
+                            );
+                            let selected = self.groove == Some(i);
+                            let p = ui.painter();
+                            if selected {
+                                p.rect_filled(r, 6., alpha(pal.accent, 0.16));
+                                p.rect_filled(
+                                    Rect::from_min_size(
+                                        r.min + Vec2::new(0., 7.),
+                                        Vec2::new(3., r.height() - 14.),
+                                    ),
+                                    1.5,
+                                    pal.accent,
+                                );
+                            } else if response.hovered() {
+                                p.rect_filled(r, 6., alpha(pal.text, 0.05));
+                            }
+                            p.text(
+                                r.left_top() + Vec2::new(12., 7.),
+                                Align2::LEFT_TOP,
+                                &g.name,
+                                FontId::proportional(12.5),
+                                if selected {
+                                    mix(pal.text, Color32::WHITE, 0.4)
+                                } else {
+                                    pal.text
+                                },
+                            );
+                            p.text(
+                                r.left_bottom() + Vec2::new(12., -6.),
+                                Align2::LEFT_BOTTOM,
+                                format!("{} · {} · {} bars", g.family, g.signature, g.bars),
+                                FontId::proportional(10.5),
+                                if selected {
+                                    alpha(pal.accent, 0.9)
+                                } else {
+                                    pal.text_dim
+                                },
+                            );
+                            if response.clicked() {
+                                self.groove = Some(i);
+                            }
+                            if response.double_clicked() {
+                                self.load_groove(i);
+                            }
+                        }
+                    });
+                ui.add_space(2.);
+                if ui
+                    .add_enabled(
+                        self.groove.is_some(),
+                        PillButton::new("LOAD INTO PATTERN")
+                            .size(Vec2::new(ui.available_width(), 32.)),
+                    )
+                    .clicked()
+                {
+                    if let Some(i) = self.groove {
                         self.load_groove(i);
                     }
                 }
-            },
-        );
-        ui.separator();
-        if ui
-            .add_enabled(
-                self.groove.is_some(),
-                egui::Button::new("Load into pattern")
-                    .min_size(Vec2::new(ui.available_width(), 30.)),
-            )
-            .clicked()
-        {
-            if let Some(i) = self.groove {
-                self.load_groove(i);
-            }
-        }
-        ui.small("Double-click a groove to load.\nOdd meters and triplets are retained.");
+                crug::caption(ui, "DOUBLE-CLICK TO LOAD · METERS KEPT");
+            });
     }
     fn load_groove(&mut self, index: usize) {
         self.checkpoint();
@@ -744,287 +1024,540 @@ impl IronRoom {
         self.tab = 1;
     }
     fn kit(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.heading("The live room");
-            ui.label(RichText::new("SALAMANDER / ACOUSTIC").color(MUTED));
-            egui::ComboBox::from_id_salt("kit")
-                .selected_text(KIT_NAMES[self.kit_name])
-                .show_ui(ui, |ui| {
-                    for (i, name) in KIT_NAMES.iter().enumerate() {
-                        if ui.selectable_label(self.kit_name == i, *name).clicked() {
+        let pal = self.theme.palette.clone();
+        Module::new("THE LIVE ROOM")
+            .id_salt("kit")
+            .radius(20.)
+            .header(|ui| {
+                crug::caption(ui, "SALAMANDER · ACOUSTIC");
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let mut kit = self.kit_name;
+                    if ui
+                        .add(
+                            Selector::new(&mut kit, &KIT_NAMES)
+                                .caption("KIT")
+                                .size(Vec2::new(200., 58.)),
+                        )
+                        .changed()
+                    {
+                        self.checkpoint();
+                        self.kit_name = kit;
+                        self.project.kit(kit);
+                        self.sound_changed();
+                        if !self.no_audio {
+                            self.prepare_sound();
+                        }
+                    }
+                    ui.add_space(8.);
+                    ui.label(
+                        RichText::new(
+                            "Strike a pad — higher on the pad plays louder — or press the letter \
+                             shown on it. Hold Shift for a softer hit.",
+                        )
+                        .color(pal.text_dim),
+                    );
+                });
+                ui.add_space(10.);
+                self.pads(ui);
+            });
+        ui.add_space(10.);
+        self.articulation(ui);
+    }
+    fn pads(&mut self, ui: &mut egui::Ui) {
+        let theme = self.theme.clone();
+        let pal = &theme.palette;
+        let cols = 6;
+        let rows = LANES.div_ceil(cols);
+        let gap = 10.;
+        let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(110.);
+        let h = 86.;
+        let (rect, _) = ui.allocate_exact_size(
+            Vec2::new(
+                cols as f32 * w + gap * (cols - 1) as f32,
+                rows as f32 * h + gap * (rows - 1) as f32,
+            ),
+            Sense::hover(),
+        );
+        let shift = ui.input(|i| i.modifiers.shift);
+        let pressed = ui.input(|i| i.pointer.any_pressed());
+        let mut hit = None;
+        for i in 0..LANES {
+            let (c, r) = (i % cols, i / cols);
+            let pr = Rect::from_min_size(
+                rect.min + Vec2::new(c as f32 * (w + gap), r as f32 * (h + gap)),
+                Vec2::new(w, h),
+            );
+            let response = ui.interact(pr, ui.scope_id().with(("pad", i)), Sense::click());
+            let down = response.is_pointer_button_down_on();
+            if down && pressed {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    let v = (1. - (pos.y - pr.top()) / pr.height()).clamp(0.05, 1.);
+                    hit = Some((i, if shift { 55 } else { (36. + 91. * v) as u8 }));
+                }
+            }
+            if !ui.is_rect_visible(pr) {
+                continue;
+            }
+            let lane = &self.content.library.lanes[i];
+            let ch = self.content.channel_index(i);
+            let accent = CHANNEL_COLORS[ch];
+            let lit = self.flash[i]
+                .max((self.peaks[ch] * 0.7).min(0.6))
+                .max(if down { 1. } else { 0. });
+            let p = ui.painter();
+            theme.skin.pad(
+                p,
+                &PadLook {
+                    rect: pr,
+                    radius: 10.,
+                    on: lit > 0.03,
+                    level: lit,
+                    accent,
+                    kind: PadKind::Pad,
+                    state: Interaction::from_response(&response),
+                },
+                pal,
+            );
+            if self.selected_lane == i {
+                p.rect_stroke(
+                    pr.expand(2.5),
+                    12.,
+                    Stroke::new(1.5, alpha(accent, 0.85)),
+                    StrokeKind::Outside,
+                );
+            }
+            let bright = lit > 0.03;
+            p.text(
+                pr.left_top() + Vec2::new(12., 11.),
+                Align2::LEFT_TOP,
+                &lane.name,
+                FontId::proportional(12.5),
+                if bright {
+                    mix(pal.text, Color32::WHITE, 0.6)
+                } else {
+                    pal.text
+                },
+            );
+            let chip =
+                Rect::from_min_size(pr.left_bottom() + Vec2::new(10., -28.), Vec2::new(22., 18.));
+            p.rect_filled(chip, 4., Color32::from_black_alpha(70));
+            p.rect_stroke(
+                chip,
+                4.,
+                Stroke::new(1., alpha(accent, 0.5)),
+                StrokeKind::Inside,
+            );
+            p.text(
+                chip.center(),
+                Align2::CENTER_CENTER,
+                lane.key.to_uppercase(),
+                FontId::monospace(11.),
+                mix(accent, Color32::WHITE, 0.3),
+            );
+            p.text(
+                pr.right_bottom() + Vec2::new(-12., -10.),
+                Align2::RIGHT_BOTTOM,
+                format!("MIDI {}", self.project.midi[i]),
+                FontId::proportional(10.),
+                pal.text_dim,
+            );
+        }
+        if let Some((lane, velocity)) = hit {
+            self.trigger(lane, velocity);
+        }
+    }
+    fn articulation(&mut self, ui: &mut egui::Ui) {
+        let i = self.selected_lane;
+        let lane = self.content.library.lanes[i].clone();
+        let color = CHANNEL_COLORS[self.content.channel_index(i)];
+        let pal = self.theme.palette.clone();
+        Module::new(format!("ARTICULATION · {}", lane.name.to_uppercase()))
+            .id_salt("articulation")
+            .radius(20.)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let options: Vec<&str> =
+                        lane.variants.iter().map(|v| v.label.as_str()).collect();
+                    let mut variant = self.project.variants[i];
+                    if ui
+                        .add(
+                            Selector::new(&mut variant, &options)
+                                .caption("LAYERS")
+                                .tint(color)
+                                .size(Vec2::new(240., 58.)),
+                        )
+                        .changed()
+                    {
+                        self.project.variants[i] = variant;
+                        self.changed();
+                    }
+                    ui.add_space(8.);
+                    if ui.add(PillButton::new("IMPORT RECORDINGS…")).clicked() {
+                        self.import_samples();
+                    }
+                    if !self.project.custom[i].is_empty() {
+                        ui.add(crug::Led::new(1.).color(TEAL));
+                        ui.label(format!(
+                            "{} custom recordings",
+                            self.project.custom[i].len()
+                        ));
+                        if ui.add(PillButton::new("RESTORE FACTORY")).clicked() {
                             self.checkpoint();
-                            self.kit_name = i;
-                            self.project.kit(i);
+                            self.project.custom[i].clear();
                             self.sound_changed();
-                            if !self.no_audio {
-                                self.prepare_sound();
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "KEY {}  ·  MIDI NOTE {}",
+                                lane.key.to_uppercase(),
+                                self.project.midi[i]
+                            ))
+                            .color(pal.text_dim),
+                        );
+                    });
+                });
+            });
+    }
+    fn editor(&mut self, ui: &mut egui::Ui) {
+        Module::new("")
+            .id_salt("editor-tools")
+            .radius(18.)
+            .margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let names: Vec<String> = self
+                        .project
+                        .patterns
+                        .iter()
+                        .map(|p| p.name.clone())
+                        .collect();
+                    let options: Vec<&str> = names.iter().map(String::as_str).collect();
+                    let mut selected = self.project.selected;
+                    if ui
+                        .add(
+                            Selector::new(&mut selected, &options)
+                                .caption("PATTERN")
+                                .size(Vec2::new(210., 58.)),
+                        )
+                        .changed()
+                    {
+                        self.project.selected = selected;
+                        self.selected_hits.clear();
+                        self.changed();
+                    }
+                    let signature = self.project.pattern().signature.clone();
+                    let mut meter = SIGNATURES.iter().position(|s| *s == signature).unwrap_or(0);
+                    if ui
+                        .add(
+                            Selector::new(&mut meter, &SIGNATURES)
+                                .caption("METER")
+                                .size(Vec2::new(110., 58.)),
+                        )
+                        .changed()
+                    {
+                        self.checkpoint();
+                        self.project.pattern_mut().signature = SIGNATURES[meter].into();
+                        let length = self.project.pattern().length();
+                        self.project
+                            .pattern_mut()
+                            .events
+                            .retain(|h| h.step < length);
+                        self.selected_hits.clear();
+                        self.changed();
+                    }
+                    ui.add_space(4.);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 6.;
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.project.pattern_mut().name)
+                                    .margin(Vec2::new(8., 6.))
+                                    .desired_width(160.),
+                            );
+                            let old = self.project.pattern().bars;
+                            let mut bars = old as f32;
+                            if ui
+                                .add(
+                                    NumberBox::new(&mut bars, 1.0..=16.0)
+                                        .label("BARS")
+                                        .decimals(0)
+                                        .speed(0.05)
+                                        .width(96.),
+                                )
+                                .changed()
+                            {
+                                let bars = (bars.round() as u32).clamp(1, 16);
+                                if bars != old {
+                                    self.project.pattern_mut().bars = bars;
+                                    let length = self.project.pattern().length();
+                                    self.project
+                                        .pattern_mut()
+                                        .events
+                                        .retain(|h| h.step < length);
+                                    self.selected_hits.clear();
+                                    self.changed();
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            if ui.add(PillButton::new("+ PATTERN")).clicked()
+                                && self.project.patterns.len() < 128
+                            {
+                                self.checkpoint();
+                                self.project.patterns.push(Pattern {
+                                    name: format!("Pattern {}", self.project.patterns.len() + 1),
+                                    bars: 2,
+                                    signature: "4/4".into(),
+                                    events: vec![],
+                                });
+                                self.project.selected = self.project.patterns.len() - 1;
+                                self.selected_hits.clear();
+                                self.changed();
+                            }
+                            if ui.add(PillButton::new("DUPLICATE")).clicked()
+                                && self.project.patterns.len() < 128
+                            {
+                                self.checkpoint();
+                                let mut p = self.project.pattern().clone();
+                                p.name.push_str(" copy");
+                                self.project.patterns.push(p);
+                                self.project.selected = self.project.patterns.len() - 1;
+                                self.changed();
+                            }
+                            if ui.add(PillButton::new("+ SONG CLIP")).clicked()
+                                && self.project.song.len() < 128
+                            {
+                                self.checkpoint();
+                                self.project.song.push(Clip {
+                                    pattern: self.project.selected,
+                                    repeats: 1,
+                                });
+                                self.changed();
+                            }
+                        });
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 6.;
+                            ui.add(
+                                Segmented::new(&mut self.tool, &["DRAW", "SELECT", "ERASE"])
+                                    .height(28.)
+                                    .segment_width(72.),
+                            );
+                            let mut snap = SNAPS
+                                .iter()
+                                .position(|s| (*s - self.snap).abs() < 1e-9)
+                                .unwrap_or(0);
+                            if ui
+                                .add(
+                                    Segmented::new(&mut snap, &["1/16", "1/32", "1/16T"])
+                                        .accent(TEAL)
+                                        .height(28.)
+                                        .segment_width(72.),
+                                )
+                                .changed()
+                            {
+                                self.snap = SNAPS[snap];
+                            }
+                        });
+                    });
+                });
+            });
+        ui.add_space(8.);
+        self.grid(ui);
+        ui.add_space(8.);
+        Module::new("")
+            .id_salt("editor-edit")
+            .radius(18.)
+            .margin(Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    crug::caption(
+                        ui,
+                        &format!(
+                            "{} HITS · {} SELECTED",
+                            self.project.pattern().events.len(),
+                            self.selected_hits.len()
+                        ),
+                    );
+                    ui.add_space(8.);
+                    let length = self.project.pattern().length();
+                    if ui.add(PillButton::new("QUANTIZE")).clicked() {
+                        self.checkpoint();
+                        let snap = self.snap;
+                        let selected = self.selected_hits.clone();
+                        for (i, h) in self.project.pattern_mut().events.iter_mut().enumerate() {
+                            if selected.is_empty() || selected.contains(&i) {
+                                h.step = (h.step / snap).round() * snap;
+                                h.step = h.step.min(length - 0.00001);
+                            }
+                        }
+                        self.changed();
+                    }
+                    if ui.add(PillButton::new("GHOST")).clicked() {
+                        self.set_velocity(42);
+                    }
+                    if ui.add(PillButton::new("FLAM")).clicked() {
+                        self.add_repeats(2, 0.025 * self.project.bpm / 15.);
+                    }
+                    if ui.add(PillButton::new("ROLL")).clicked() {
+                        self.add_repeats(4, 0.5);
+                    }
+                    if ui
+                        .add(PillButton::new("DELETE").accent(Accent::RED))
+                        .clicked()
+                    {
+                        self.delete_selection();
+                    }
+                    if let Some(&i) = self.selected_hits.first() {
+                        if i < self.project.pattern().events.len() {
+                            ui.add_space(10.);
+                            let mut velocity = f32::from(self.project.pattern().events[i].velocity);
+                            if ui
+                                .add(
+                                    Knob::new(&mut velocity, 1.0..=127.0)
+                                        .diameter(30.)
+                                        .arc(true)
+                                        .label("VELOCITY")
+                                        .step(1.)
+                                        .formatter(|v| format!("{v:.0}")),
+                                )
+                                .changed()
+                            {
+                                self.set_velocity(velocity.round().clamp(1., 127.) as u8);
+                            }
+                            let mut probability = self.project.pattern().events[i].prob;
+                            if ui
+                                .add(
+                                    Knob::new(&mut probability, 0.0..=1.0)
+                                        .diameter(30.)
+                                        .arc(true)
+                                        .accent(TEAL)
+                                        .label("CHANCE")
+                                        .default_value(1.)
+                                        .formatter(percent),
+                                )
+                                .changed()
+                            {
+                                for j in self.selected_hits.clone() {
+                                    self.project.pattern_mut().events[j].prob = probability;
+                                }
+                                self.changed();
                             }
                         }
                     }
                 });
-        });
-        ui.label("Click a pad or play the letter below it. Hold Shift for a softer hit.");
-        ui.add_space(12.);
-        let width = ((ui.available_width() - 24.) / 4.).max(100.);
-        egui::Grid::new("pads")
-            .num_columns(4)
-            .spacing([8., 8.])
-            .show(ui, |ui| {
-                for i in 0..LANES {
-                    let lane = &self.content.library.lanes[i];
-                    let selected = self.selected_lane == i;
-                    let ch = self.content.channel_index(i);
-                    let pulse = self.peaks[ch].min(1.);
-                    let fill = if selected {
-                        Color32::from_rgb(91, 55, 36)
-                    } else if pulse > 0.15 {
-                        Color32::from_rgb(39, 53, 49)
-                    } else {
-                        PANEL
-                    };
-                    let label = format!(
-                        "{}\n\n[ {} ]   MIDI {}",
-                        lane.name,
-                        lane.key.to_uppercase(),
-                        self.project.midi[i]
-                    );
-                    if ui
-                        .add_sized(
-                            [width, 82.],
-                            egui::Button::new(RichText::new(label).size(13.))
-                                .fill(fill)
-                                .stroke(Stroke::new(
-                                    if selected { 1.5 } else { 0.5 },
-                                    if selected {
-                                        ORANGE
-                                    } else {
-                                        Color32::from_gray(57)
-                                    },
-                                )),
-                        )
-                        .clicked()
-                    {
-                        self.audition(i, ui.input(|i| i.modifiers.shift));
-                    }
-                    if i % 4 == 3 {
-                        ui.end_row();
-                    }
-                }
             });
-        ui.add_space(12.);
-        ui.separator();
-        self.articulation(ui);
     }
-    fn articulation(&mut self, ui: &mut egui::Ui) {
-        let i = self.selected_lane;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(&self.content.library.lanes[i].name).strong());
-            let variants = self.content.library.lanes[i].variants.clone();
-            egui::ComboBox::from_id_salt("variant")
-                .selected_text(&variants[self.project.variants[i]].label)
-                .show_ui(ui, |ui| {
-                    for (v, item) in variants.iter().enumerate() {
-                        if ui
-                            .selectable_value(&mut self.project.variants[i], v, &item.label)
-                            .changed()
-                        {
-                            self.changed();
-                        }
-                    }
-                });
-            if ui.button("Import recordings…").clicked() {
-                self.import_samples();
-            }
-            if !self.project.custom[i].is_empty() {
-                ui.label(format!(
-                    "{} custom recordings",
-                    self.project.custom[i].len()
-                ));
-                if ui.button("Restore factory").clicked() {
-                    self.checkpoint();
-                    self.project.custom[i].clear();
-                    self.sound_changed();
-                }
-            }
-        });
-    }
-    fn editor(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let names: Vec<_> = self
-                .project
-                .patterns
-                .iter()
-                .map(|p| p.name.clone())
-                .collect();
-            egui::ComboBox::from_id_salt("pattern")
-                .selected_text(&names[self.project.selected])
-                .show_ui(ui, |ui| {
-                    for (i, n) in names.iter().enumerate() {
-                        if ui
-                            .selectable_value(&mut self.project.selected, i, n)
-                            .changed()
-                        {
-                            self.selected_hits.clear();
-                            self.changed();
-                        }
-                    }
-                });
-            if ui.button("+ Pattern").clicked() && self.project.patterns.len() < 128 {
-                self.checkpoint();
-                self.project.patterns.push(Pattern {
-                    name: format!("Pattern {}", self.project.patterns.len() + 1),
-                    bars: 2,
-                    signature: "4/4".into(),
-                    events: vec![],
-                });
-                self.project.selected = self.project.patterns.len() - 1;
-                self.selected_hits.clear();
-                self.changed();
-            }
-            if ui.button("Duplicate").clicked() && self.project.patterns.len() < 128 {
-                self.checkpoint();
-                let mut p = self.project.pattern().clone();
-                p.name.push_str(" copy");
-                self.project.patterns.push(p);
-                self.project.selected = self.project.patterns.len() - 1;
-                self.changed();
-            }
-            if ui.button("+ Song clip").clicked() && self.project.song.len() < 128 {
-                self.checkpoint();
-                self.project.song.push(Clip {
-                    pattern: self.project.selected,
-                    repeats: 1,
-                });
-                self.changed();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.project.pattern_mut().name)
-                    .desired_width(150.),
-            );
-            ui.label("Bars");
-            let old = self.project.pattern().bars;
-            if ui
-                .add(egui::DragValue::new(&mut self.project.pattern_mut().bars).range(1..=16))
-                .changed()
-            {
-                let length = self.project.pattern().length();
-                self.project
-                    .pattern_mut()
-                    .events
-                    .retain(|h| h.step < length);
-                self.changed();
-                if old != self.project.pattern().bars {
-                    self.selected_hits.clear();
-                }
-            }
-            let signature = self.project.pattern().signature.clone();
-            egui::ComboBox::from_id_salt("meter")
-                .selected_text(&signature)
-                .show_ui(ui, |ui| {
-                    for s in [
-                        "4/4", "3/4", "5/4", "5/8", "6/8", "7/8", "9/8", "11/8", "12/8",
-                    ] {
-                        if ui.selectable_label(signature == s, s).clicked() {
-                            self.checkpoint();
-                            self.project.pattern_mut().signature = s.into();
-                            let length = self.project.pattern().length();
-                            self.project
-                                .pattern_mut()
-                                .events
-                                .retain(|h| h.step < length);
-                            self.selected_hits.clear();
-                            self.changed();
-                        }
-                    }
-                });
-            ui.separator();
-            ui.selectable_value(&mut self.tool, 0, "Draw");
-            ui.selectable_value(&mut self.tool, 1, "Select");
-            ui.selectable_value(&mut self.tool, 2, "Erase");
-            egui::ComboBox::from_id_salt("snap")
-                .selected_text(if self.snap == 1. {
-                    "1/16"
-                } else if self.snap == 0.5 {
-                    "1/32"
-                } else {
-                    "1/16T"
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.snap, 1., "1/16");
-                    ui.selectable_value(&mut self.snap, 0.5, "1/32");
-                    ui.selectable_value(&mut self.snap, 1. / 3., "1/16 triplet");
-                });
-        });
+    /// The drum grid: lanes × steps, drawn on a recessed crug screen.
+    fn grid(&mut self, ui: &mut egui::Ui) {
+        let pal = self.theme.palette.clone();
         let length = self.project.pattern().length();
+        let per_bar = (length / f64::from(self.project.pattern().bars.max(1))).max(1.) as usize;
         let col = 26.;
-        let row = 25.;
-        let left = 130.;
-        let top = 25.;
+        let row = 23.;
+        let left = 140.;
+        let top = 26.;
         let position = self.audio.as_ref().map_or(0., |a| {
             f64::from_bits(a.control.shared.position.load(Ordering::Relaxed)) % length
         });
+        let playing = self.playing();
         egui::ScrollArea::both()
             .id_salt("drum-grid")
-            .max_height(475.)
+            .max_height(LANES as f32 * row + top + 22.)
             .show(ui, |ui| {
                 let (size, response) = ui.allocate_exact_size(
                     Vec2::new(
-                        left + length as f32 * col + 8.,
-                        top + LANES as f32 * row + 8.,
+                        (left + length as f32 * col + 10.).max(ui.available_width()),
+                        top + LANES as f32 * row + 10.,
                     ),
                     Sense::click_and_drag(),
                 );
+                crug::paint_surface(ui, size, 12., SurfaceKind::Screen);
                 let painter = ui.painter_at(size);
-                painter.rect_filled(size, 4., Color32::from_rgb(23, 26, 30));
+                let grid_right = size.left() + left + length as f32 * col;
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        size.min + Vec2::new(4., top),
+                        Pos2::new(size.left() + left - 2., size.bottom() - 6.),
+                    ),
+                    6.,
+                    Color32::from_black_alpha(40),
+                );
                 for i in 0..LANES {
                     let y = size.top() + top + i as f32 * row;
-                    painter.rect_filled(
-                        Rect::from_min_size(
-                            Pos2::new(size.left(), y),
-                            Vec2::new(size.width(), row - 1.),
-                        ),
-                        0.,
-                        if i % 2 == 0 {
-                            Color32::from_rgb(29, 32, 37)
-                        } else {
-                            Color32::from_rgb(25, 28, 32)
-                        },
+                    if i % 2 == 0 {
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(size.left() + left, y),
+                                Pos2::new(grid_right, y + row),
+                            ),
+                            0.,
+                            alpha(pal.text, 0.025),
+                        );
+                    }
+                    let color = CHANNEL_COLORS[self.content.channel_index(i)];
+                    let selected = i == self.selected_lane;
+                    painter.circle_filled(
+                        Pos2::new(size.left() + 16., y + row / 2.),
+                        3.,
+                        if selected { color } else { alpha(color, 0.55) },
                     );
                     painter.text(
-                        Pos2::new(size.left() + 8., y + row / 2.),
-                        egui::Align2::LEFT_CENTER,
+                        Pos2::new(size.left() + 26., y + row / 2.),
+                        Align2::LEFT_CENTER,
                         &self.content.library.lanes[i].name,
-                        egui::FontId::proportional(11.),
-                        if i == self.selected_lane {
-                            ORANGE
+                        FontId::proportional(11.),
+                        if selected {
+                            mix(color, Color32::WHITE, 0.25)
                         } else {
-                            MUTED
+                            pal.text_dim
                         },
                     );
                 }
                 for s in 0..=length as usize {
                     let x = size.left() + left + s as f32 * col;
-                    let major = s % 4 == 0;
+                    let bar = s % per_bar == 0;
+                    let beat = s % 4 == 0;
                     painter.line_segment(
-                        [Pos2::new(x, size.top() + top), Pos2::new(x, size.bottom())],
+                        [
+                            Pos2::new(x, size.top() + top),
+                            Pos2::new(x, size.bottom() - 6.),
+                        ],
                         Stroke::new(
-                            if major { 1. } else { 0.5 },
-                            if major {
-                                Color32::from_gray(69)
+                            if bar { 1.2 } else { 1. },
+                            if bar {
+                                alpha(pal.accent, 0.35)
+                            } else if beat {
+                                alpha(pal.text, 0.12)
                             } else {
-                                Color32::from_gray(43)
+                                alpha(pal.text, 0.045)
                             },
                         ),
                     );
-                    if major {
+                    if beat && s < length as usize {
                         painter.text(
-                            Pos2::new(x + 4., size.top() + 11.),
-                            egui::Align2::LEFT_CENTER,
-                            format!("{}", s / 4 + 1),
-                            egui::FontId::monospace(10.),
-                            MUTED,
+                            Pos2::new(x + 4., size.top() + 14.),
+                            Align2::LEFT_CENTER,
+                            if bar {
+                                format!("{}", s / per_bar + 1)
+                            } else {
+                                format!("{}.{}", s / per_bar + 1, (s % per_bar) / 4 + 1)
+                            },
+                            FontId::monospace(if bar { 11. } else { 9.5 }),
+                            if bar {
+                                alpha(pal.accent, 0.9)
+                            } else {
+                                pal.text_dim
+                            },
                         );
                     }
                 }
@@ -1035,32 +1568,48 @@ impl IronRoom {
                     let x = size.left() + left + h.step as f32 * col;
                     let y = size.top() + top + lane as f32 * row;
                     let r = Rect::from_min_size(
-                        Pos2::new(x + 1., y + 3.),
-                        Vec2::new((col * self.snap as f32 - 2.).max(7.), row - 6.),
+                        Pos2::new(x + 1.5, y + 3.5),
+                        Vec2::new((col * self.snap as f32 - 3.).max(7.), row - 7.),
                     );
-                    let fill = if self.selected_hits.contains(&i) {
-                        TEAL
+                    let color = CHANNEL_COLORS[self.content.channel_index(lane)];
+                    let v = f32::from(h.velocity) / 127.;
+                    let selected = self.selected_hits.contains(&i);
+                    let fill = if selected {
+                        mix(TEAL, Color32::WHITE, 0.25)
                     } else {
-                        Color32::from_rgb(
-                            110 + h.velocity,
-                            70 + (h.velocity as f32 * 0.45) as u8,
-                            45,
-                        )
+                        mix(shade(color, -0.6), color, 0.35 + 0.65 * v)
                     };
-                    painter.rect_filled(r, 2., fill);
+                    let fill = alpha(fill, 0.45 + 0.55 * h.prob.clamp(0., 1.));
+                    painter.rect_filled(r.expand(1.5), 4., alpha(fill, 0.18 * v));
+                    painter.rect_filled(r, 3., fill);
+                    painter.line_segment(
+                        [
+                            r.left_top() + Vec2::new(2., 1.),
+                            r.right_top() + Vec2::new(-2., 1.),
+                        ],
+                        Stroke::new(1., alpha(Color32::WHITE, 0.25)),
+                    );
+                    if selected {
+                        painter.rect_stroke(
+                            r,
+                            3.,
+                            Stroke::new(1., Color32::WHITE),
+                            StrokeKind::Outside,
+                        );
+                    }
                     if pointer.is_some_and(|p| r.contains(p)) {
                         under = Some(i);
                     }
                 }
-                if self
-                    .audio
-                    .as_ref()
-                    .is_some_and(|a| a.control.shared.running.load(Ordering::Relaxed))
-                {
+                if playing {
                     let x = size.left() + left + position as f32 * col;
-                    painter.line_segment(
-                        [Pos2::new(x, size.top()), Pos2::new(x, size.bottom())],
-                        Stroke::new(1.5, TEAL),
+                    glow_line(
+                        &painter,
+                        Pos2::new(x, size.top() + 4.),
+                        Pos2::new(x, size.bottom() - 6.),
+                        1.5,
+                        TEAL,
+                        6.,
                     );
                 }
                 let snap = self.snap;
@@ -1128,12 +1677,8 @@ impl IronRoom {
                         }
                         if let Some(start) = self.marquee {
                             let r = Rect::from_two_pos(start, pos);
-                            painter.rect_stroke(
-                                r,
-                                0.,
-                                Stroke::new(1., TEAL),
-                                egui::StrokeKind::Inside,
-                            );
+                            painter.rect_filled(r, 2., alpha(TEAL, 0.08));
+                            painter.rect_stroke(r, 2., Stroke::new(1., TEAL), StrokeKind::Inside);
                             self.selected_hits = self
                                 .project
                                 .pattern()
@@ -1211,63 +1756,6 @@ impl IronRoom {
                     }
                 }
             });
-        ui.horizontal(|ui| {
-            ui.small(format!(
-                "{} hits · {} selected",
-                self.project.pattern().events.len(),
-                self.selected_hits.len()
-            ));
-            if ui.button("Quantize").clicked() {
-                self.checkpoint();
-                let snap = self.snap;
-                let selected = self.selected_hits.clone();
-                for (i, h) in self.project.pattern_mut().events.iter_mut().enumerate() {
-                    if selected.is_empty() || selected.contains(&i) {
-                        h.step = (h.step / snap).round() * snap;
-                        h.step = h.step.min(length - 0.00001);
-                    }
-                }
-                self.changed();
-            }
-            if ui.button("Ghost").clicked() {
-                self.set_velocity(42);
-            }
-            if ui.button("Flam").clicked() {
-                self.add_repeats(2, 0.025 * self.project.bpm / 15.);
-            }
-            if ui.button("Roll").clicked() {
-                self.add_repeats(4, 0.5);
-            }
-            if ui.button("Delete").clicked() {
-                self.delete_selection();
-            }
-            if let Some(&i) = self.selected_hits.first() {
-                if i < self.project.pattern().events.len() {
-                    let mut velocity = self.project.pattern().events[i].velocity;
-                    if ui
-                        .add(egui::Slider::new(&mut velocity, 1..=127).text("Velocity"))
-                        .changed()
-                    {
-                        self.set_velocity(velocity);
-                    }
-                    let mut probability = self.project.pattern().events[i].prob;
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut probability)
-                                .range(0. ..=1.)
-                                .speed(0.01)
-                                .prefix("Chance "),
-                        )
-                        .changed()
-                    {
-                        for j in self.selected_hits.clone() {
-                            self.project.pattern_mut().events[j].prob = probability;
-                        }
-                        self.changed();
-                    }
-                }
-            }
-        });
     }
     fn set_velocity(&mut self, v: u8) {
         for i in self.selected_hits.clone() {
@@ -1312,262 +1800,674 @@ impl IronRoom {
         self.changed();
     }
     fn song(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Song arrangement");
-        ui.label("Add clips from the drum editor. Every clip refers to its source pattern.");
-        let mut action = None;
-        for i in 0..self.project.song.len() {
-            let clip = self.project.song[i].clone();
-            let name = self.project.patterns[clip.pattern].name.clone();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("{:02}", i + 1)).color(ORANGE));
-                ui.label(name);
-                let mut repeats = clip.repeats;
-                if ui
-                    .add(
-                        egui::DragValue::new(&mut repeats)
-                            .range(1..=32)
-                            .prefix("Repeat × "),
+        let pal = self.theme.palette.clone();
+        Module::new("SONG ARRANGEMENT")
+            .id_salt("song")
+            .radius(20.)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Add clips from the drum editor. Every clip refers to its source pattern.",
                     )
-                    .changed()
-                {
-                    self.checkpoint();
-                    self.project.song[i].repeats = repeats;
-                    self.changed();
-                }
-                if ui.button("Edit").clicked() {
-                    self.project.selected = clip.pattern;
-                    self.tab = 1;
-                    self.selected_hits.clear();
-                    self.changed();
-                }
-                if ui.add_enabled(i > 0, egui::Button::new("↑")).clicked() {
-                    action = Some((i, 0));
-                }
-                if ui
-                    .add_enabled(i + 1 < self.project.song.len(), egui::Button::new("↓"))
-                    .clicked()
-                {
-                    action = Some((i, 1));
-                }
-                if ui.button("Remove").clicked() {
-                    action = Some((i, 2));
-                }
-            });
-        }
-        if let Some((i, a)) = action {
-            self.checkpoint();
-            match a {
-                0 => self.project.song.swap(i, i - 1),
-                1 => self.project.song.swap(i, i + 1),
-                _ => {
-                    self.project.song.remove(i);
-                }
-            }
-            self.changed();
-        }
-        if self.project.song.is_empty() {
-            ui.add_space(35.);
-            ui.label("Your song starts with a pattern. Open Drum editor and choose + Song clip.");
-        }
-    }
-    fn mixer(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("MIXER").color(ORANGE).strong());
-            egui::ComboBox::from_id_salt("mixpreset")
-                .selected_text(MIX_NAMES[self.mix_name])
-                .show_ui(ui, |ui| {
-                    for (i, name) in MIX_NAMES.iter().enumerate() {
-                        if ui.selectable_label(self.mix_name == i, *name).clicked() {
+                    .color(pal.text_dim),
+                );
+                ui.add_space(6.);
+                let mut action = None;
+                for i in 0..self.project.song.len() {
+                    let clip = self.project.song[i].clone();
+                    let name = self.project.patterns[clip.pattern].name.clone();
+                    let (row, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 48.), Sense::hover());
+                    crug::paint_surface(ui, row, 12., SurfaceKind::Well);
+                    let mut ui = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(row.shrink2(Vec2::new(14., 6.)))
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    ui.spacing_mut().item_spacing.x = 10.;
+                    let (n, _) = ui.allocate_exact_size(Vec2::new(30., 24.), Sense::hover());
+                    ui.painter().text(
+                        n.left_center(),
+                        Align2::LEFT_CENTER,
+                        format!("{:02}", i + 1),
+                        FontId::monospace(16.),
+                        pal.accent,
+                    );
+                    let (t, _) = ui.allocate_exact_size(Vec2::new(260., 24.), Sense::hover());
+                    ui.painter().text(
+                        t.left_center(),
+                        Align2::LEFT_CENTER,
+                        &name,
+                        FontId::proportional(13.),
+                        pal.text,
+                    );
+                    let mut repeats = clip.repeats as f32;
+                    if ui
+                        .add(
+                            NumberBox::new(&mut repeats, 1.0..=32.0)
+                                .label("REPEAT")
+                                .unit("×")
+                                .decimals(0)
+                                .speed(0.05)
+                                .width(120.),
+                        )
+                        .changed()
+                    {
+                        let repeats = (repeats.round() as u32).clamp(1, 32);
+                        if repeats != clip.repeats {
                             self.checkpoint();
-                            self.mix_name = i;
-                            self.project.mix_preset(i);
-                            self.sound_changed();
+                            self.project.song[i].repeats = repeats;
+                            self.changed();
                         }
                     }
-                });
-            ui.label("Room");
-            if ui
-                .add(egui::Slider::new(&mut self.project.room, 0. ..=1.).show_value(false))
-                .changed()
-            {
-                self.changed();
-            }
-            ui.label("Parallel");
-            if ui
-                .add(egui::Slider::new(&mut self.project.parallel, 0. ..=1.).show_value(false))
-                .changed()
-            {
-                self.changed();
-            }
-            ui.label("Master");
-            if ui
-                .add(egui::Slider::new(&mut self.project.master, 0. ..=1.5).show_value(false))
-                .changed()
-            {
-                self.changed();
-            }
-        });
-        let width = ((ui.available_width() - 10. * 8.) / 11.).max(62.);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        if ui
+                            .add(
+                                IconButton::new(Icon::Close)
+                                    .ghost()
+                                    .diameter(26.)
+                                    .accent(Accent::RED)
+                                    .tooltip("Remove clip"),
+                            )
+                            .clicked()
+                        {
+                            action = Some((i, 2));
+                        }
+                        if ui
+                            .add_enabled(
+                                i + 1 < self.project.song.len(),
+                                IconButton::new(Icon::ChevronDown)
+                                    .ghost()
+                                    .diameter(26.)
+                                    .tooltip("Move later"),
+                            )
+                            .clicked()
+                        {
+                            action = Some((i, 1));
+                        }
+                        if ui
+                            .add_enabled(
+                                i > 0,
+                                IconButton::new(Icon::ChevronUp)
+                                    .ghost()
+                                    .diameter(26.)
+                                    .tooltip("Move earlier"),
+                            )
+                            .clicked()
+                        {
+                            action = Some((i, 0));
+                        }
+                        if ui.add(PillButton::new("EDIT")).clicked() {
+                            self.project.selected = clip.pattern;
+                            self.tab = 1;
+                            self.selected_hits.clear();
+                            self.changed();
+                        }
+                    });
+                }
+                if let Some((i, a)) = action {
+                    self.checkpoint();
+                    match a {
+                        0 => self.project.song.swap(i, i - 1),
+                        1 => self.project.song.swap(i, i + 1),
+                        _ => {
+                            self.project.song.remove(i);
+                        }
+                    }
+                    self.changed();
+                }
+                if self.project.song.is_empty() {
+                    ui.add_space(30.);
+                    ui.vertical_centered(|ui| {
+                        crug::caption(ui, "YOUR SONG STARTS WITH A PATTERN");
+                        ui.label(
+                            RichText::new("Open Drum editor and choose + SONG CLIP.")
+                                .color(pal.text_dim),
+                        );
+                    });
+                    ui.add_space(30.);
+                }
+            });
+    }
+    fn mixer(&mut self, ui: &mut egui::Ui) {
+        // Everything in a strip except the fader is ~145 pt tall; keep a margin for the
+        // horizontal scrollbar so the panel never grows to fit its own content.
+        let fader = (ui.available_height() - 156.).clamp(80., 340.);
+        // Fill the panel so its height stays where the user dragged it instead of
+        // shrinking to (and feeding back into) the fader height.
         egui::ScrollArea::horizontal()
             .id_salt("mixerscroll")
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
                     for i in 0..CHANNELS {
-                        let name = self.content.library.channels[i].name.clone();
-                        let selected = self.selected_channel == i;
-                        egui::Frame::new()
-                            .fill(if selected {
-                                Color32::from_rgb(47, 40, 35)
-                            } else {
-                                PANEL
-                            })
-                            .inner_margin(7.)
-                            .show(ui, |ui| {
-                                ui.set_width(width - 14.);
-                                ui.vertical_centered(|ui| {
-                                    if ui
-                                        .selectable_label(selected, RichText::new(name).size(11.))
-                                        .clicked()
-                                    {
-                                        self.selected_channel = i;
-                                    }
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .toggle_value(&mut self.project.channels[i].mute, "M")
-                                            .changed()
-                                        {
-                                            self.changed();
-                                        }
-                                        if ui
-                                            .toggle_value(&mut self.project.channels[i].solo, "S")
-                                            .changed()
-                                        {
-                                            self.changed();
-                                        }
-                                    });
-                                    let pan = ui.add(
-                                        egui::Slider::new(
-                                            &mut self.project.channels[i].pan,
-                                            -1. ..=1.,
-                                        )
-                                        .show_value(false),
-                                    );
-                                    if pan.changed() {
-                                        self.changed();
-                                    }
-                                    ui.horizontal(|ui| {
-                                        if ui
-                                            .add(
-                                                egui::Slider::new(
-                                                    &mut self.project.channels[i].volume,
-                                                    0. ..=1.5,
-                                                )
-                                                .vertical()
-                                                .show_value(false),
-                                            )
-                                            .changed()
-                                        {
-                                            self.changed();
-                                        }
-                                        meter_ui(ui, self.peaks[i], 9., 82.);
-                                    });
-                                    let gain = self.project.channels[i].volume;
-                                    ui.small(if gain <= 0. {
-                                        "−∞ dB".into()
-                                    } else {
-                                        format!("{:.1} dB", 20. * gain.log10())
-                                    });
-                                });
-                            });
+                        self.strip(ui, i, fader);
                     }
+                    ui.add_space(4.);
+                    self.master_strip(ui, fader);
                 });
             });
+    }
+    /// Name plate under a strip; click to select the channel for Channel FX.
+    fn name_plate(ui: &mut egui::Ui, name: &str, color: Color32, selected: bool) -> egui::Response {
+        let theme = crug::theme(ui.ctx());
+        let (r, response) = ui.allocate_exact_size(Vec2::new(98., 24.), Sense::click());
+        let p = ui.painter();
+        let k = if selected {
+            0.5
+        } else if response.hovered() {
+            0.32
+        } else {
+            0.2
+        };
+        p.rect_filled(r, 5., alpha(color, k));
+        p.rect_filled(
+            Rect::from_min_size(r.min, Vec2::new(r.width(), 3.)),
+            1.5,
+            color,
+        );
+        p.text(
+            r.center() + Vec2::new(0., 1.),
+            Align2::CENTER_CENTER,
+            name,
+            FontId::proportional(theme.typography.label_size * 1.1),
+            if selected {
+                Color32::WHITE
+            } else {
+                theme.palette.text
+            },
+        );
+        response
+    }
+    fn strip(&mut self, ui: &mut egui::Ui, i: usize, fader: f32) {
+        let color = CHANNEL_COLORS[i];
+        let selected = self.selected_channel == i;
+        let name = self.content.library.channels[i].name.clone();
+        let level = peak_db(self.peaks[i]);
+        let (mut changed, mut sound, mut select) = (false, false, false);
+        Module::new("")
+            .id_salt(("strip", i))
+            .radius(14.)
+            .margin(Margin::symmetric(3, 8))
+            .show(ui, |ui| {
+                ui.set_width(104.);
+                ui.spacing_mut().item_spacing = Vec2::new(2., 5.);
+                ui.vertical_centered(|ui| {
+                    let s = &mut self.project.channels[i];
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.);
+                        sound |= ui
+                            .add(
+                                Knob::new(&mut s.room, 0.0..=1.0)
+                                    .diameter(26.)
+                                    .label("ROOM")
+                                    .accent(Accent::VIOLET)
+                                    .formatter(percent),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                Knob::new(&mut s.pan, -1.0..=1.0)
+                                    .diameter(26.)
+                                    .bipolar()
+                                    .arc(true)
+                                    .label("PAN")
+                                    .accent(color)
+                                    .default_value(0.)
+                                    .formatter(pan_text),
+                            )
+                            .changed();
+                    });
+                    ui.horizontal(|ui| {
+                        ui.add_space(9.);
+                        ui.spacing_mut().item_spacing.x = 4.;
+                        let chip = Vec2::new(26., 22.);
+                        changed |= ui
+                            .add(ToggleChip::new(&mut s.mute, "M").accent(ORANGE).size(chip))
+                            .changed();
+                        changed |= ui
+                            .add(ToggleChip::new(&mut s.solo, "S").accent(YELLOW).size(chip))
+                            .changed();
+                        sound |= ui
+                            .add(
+                                IconButton::toggle(&mut s.polarity, Icon::Phase)
+                                    .diameter(24.)
+                                    .accent(TEAL)
+                                    .tooltip("Invert polarity"),
+                            )
+                            .changed();
+                    });
+                    let mut db = to_db(s.volume);
+                    let shown = if s.mute { -120. } else { level };
+                    if ui
+                        .add(
+                            LevelFader::new(&mut db, -60.0..=3.5)
+                                .levels(shown, shown)
+                                .height(fader)
+                                .marks(&[0., -12., -24., -48.])
+                                .colors([(0.0, Accent::GREEN), (0.85, YELLOW), (1.0, Accent::RED)])
+                                .default_value(0.),
+                        )
+                        .changed()
+                    {
+                        s.volume = from_db(db).min(1.5);
+                        changed = true;
+                    }
+                    select = Self::name_plate(ui, &name, color, selected).clicked();
+                });
+            });
+        if select {
+            self.selected_channel = i;
+        }
+        if sound {
+            self.sound_changed();
+        } else if changed {
+            self.changed();
+        }
+    }
+    fn master_strip(&mut self, ui: &mut egui::Ui, fader: f32) {
+        let level = peak_db(self.master_peak);
+        let mut preset = self.mix_name;
+        let (mut changed, mut pick) = (false, false);
+        Module::new("")
+            .id_salt("master-strip")
+            .radius(14.)
+            .margin(Margin::symmetric(3, 8))
+            .show(ui, |ui| {
+                ui.set_width(104.);
+                ui.spacing_mut().item_spacing = Vec2::new(2., 5.);
+                ui.vertical_centered(|ui| {
+                    pick = ui
+                        .add(
+                            Selector::new(&mut preset, &MIX_NAMES)
+                                .caption("MIX")
+                                .size(Vec2::new(100., 40.)),
+                        )
+                        .on_hover_text(MIX_NAMES[preset])
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.add_space(4.);
+                        changed |= ui
+                            .add(
+                                Knob::new(&mut self.project.room, 0.0..=1.0)
+                                    .diameter(24.)
+                                    .label("ROOM")
+                                    .accent(Accent::VIOLET)
+                                    .formatter(percent),
+                            )
+                            .on_hover_text("Shared room return")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                Knob::new(&mut self.project.parallel, 0.0..=1.0)
+                                    .diameter(24.)
+                                    .label("PARALLEL")
+                                    .accent(TEAL)
+                                    .formatter(percent),
+                            )
+                            .on_hover_text("Parallel compression blend")
+                            .changed();
+                    });
+                    let mut db = to_db(self.project.master);
+                    if ui
+                        .add(
+                            LevelFader::new(&mut db, -60.0..=3.5)
+                                .levels(level, level)
+                                .height((fader - 13.).max(80.))
+                                .marks(&[0., -12., -24., -48.])
+                                .colors([(0.0, Accent::GREEN), (0.85, YELLOW), (1.0, Accent::RED)])
+                                .default_value(0.),
+                        )
+                        .changed()
+                    {
+                        self.project.master = from_db(db).min(1.5);
+                        changed = true;
+                    }
+                    Self::name_plate(ui, "MASTER", ORANGE, false);
+                });
+            });
+        if pick {
+            self.checkpoint();
+            self.mix_name = preset;
+            self.project.mix_preset(preset);
+            self.sound_changed();
+        } else if changed {
+            self.changed();
+        }
     }
     fn channel_fx(&mut self, ui: &mut egui::Ui) {
         let i = self.selected_channel;
-        ui.heading(format!(
-            "{} · channel processing",
-            self.content.library.channels[i].name
-        ));
-        ui.label("Levels, pan, mute, solo and sends update live. Apply sound edits to update EQ, compression, tuning or decay.");
+        let color = CHANNEL_COLORS[i];
+        let pal = self.theme.palette.clone();
+        let level = peak_db(self.peaks[i]);
         let before = self.project.channels[i];
-        egui::Grid::new("fx")
-            .num_columns(4)
-            .spacing([20., 12.])
+        let before_decay = self.project.room_decay;
+        let name = self.content.library.channels[i].name.to_uppercase();
+        let dirty = self.sound_dirty;
+        let mut apply = false;
+        const D: f32 = 42.;
+        Module::new(format!("{name} · CHANNEL PROCESSING"))
+            .id_salt("channel-fx")
+            .radius(20.)
+            .header(|ui| {
+                crug::caption(ui, "CLICK A NAME IN THE MIXER TO SWITCH CHANNEL");
+            })
             .show(ui, |ui| {
-                let s = &mut self.project.channels[i];
-                ui.label("High-pass");
-                ui.add(
-                    egui::Slider::new(&mut s.hpf, 20. ..=2000.)
-                        .logarithmic(true)
-                        .suffix(" Hz"),
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new(
+                        "Level, pan, mute and solo update live. EQ, dynamics, tuning, decay and \
+                         room settings take effect when you apply sound edits.",
+                    )
+                    .color(pal.text_dim),
                 );
-                ui.label("Low shelf");
-                ui.add(egui::Slider::new(&mut s.low, -18. ..=18.).suffix(" dB"));
-                ui.end_row();
-                ui.label("Mid EQ · 1.5 kHz");
-                ui.add(egui::Slider::new(&mut s.mid, -18. ..=18.).suffix(" dB"));
-                ui.label("High shelf");
-                ui.add(egui::Slider::new(&mut s.high, -18. ..=18.).suffix(" dB"));
-                ui.end_row();
-                ui.label("Tuning");
-                ui.add(egui::Slider::new(&mut s.tune, -12. ..=12.).suffix(" st"));
-                ui.label("Decay");
-                ui.add(egui::Slider::new(&mut s.decay, 0.05..=1.));
-                ui.end_row();
-                ui.label("Threshold");
-                ui.add(egui::Slider::new(&mut s.threshold, -60. ..=0.).suffix(" dB"));
-                ui.label("Ratio");
-                ui.add(egui::Slider::new(&mut s.ratio, 1. ..=20.));
-                ui.end_row();
-                ui.label("Attack");
-                ui.add(egui::Slider::new(&mut s.attack, 0.1..=100.).suffix(" ms"));
-                ui.label("Release");
-                ui.add(egui::Slider::new(&mut s.release, 10. ..=1000.).suffix(" ms"));
-                ui.end_row();
-                ui.label("Makeup");
-                ui.add(egui::Slider::new(&mut s.makeup, 0. ..=18.).suffix(" dB"));
-                ui.label("Room send");
-                ui.add(egui::Slider::new(&mut s.room, 0. ..=1.));
-                ui.end_row();
-                ui.checkbox(&mut s.polarity, "Invert polarity");
-                ui.end_row();
+                ui.add_space(6.);
+                let s = &mut self.project.channels[i];
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.;
+                    Module::new("EQ")
+                        .id_salt("fx-eq")
+                        .radius(16.)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Knob::new(&mut s.hpf, 20.0..=2000.0)
+                                        .diameter(D)
+                                        .logarithmic()
+                                        .arc(true)
+                                        .label("HIGH-PASS")
+                                        .accent(color)
+                                        .default_value(25.)
+                                        .range_labels("20", "2k")
+                                        .formatter(crug::format_hz),
+                                );
+                                for (value, label) in [
+                                    (&mut s.low, "LOW"),
+                                    (&mut s.mid, "MID 1.5K"),
+                                    (&mut s.high, "HIGH"),
+                                ] {
+                                    ui.add(
+                                        Knob::new(value, -18.0..=18.0)
+                                            .diameter(D)
+                                            .bipolar()
+                                            .arc(true)
+                                            .label(label)
+                                            .accent(color)
+                                            .default_value(0.)
+                                            .range_labels("-18", "+18")
+                                            .formatter(decibels),
+                                    );
+                                }
+                            });
+                        });
+                    Module::new("DYNAMICS")
+                        .id_salt("fx-dyn")
+                        .radius(16.)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    CompressorCurve::new(&mut s.threshold, &mut s.ratio)
+                                        .size(Vec2::splat(104.))
+                                        .floor(-60.)
+                                        .input_level(level)
+                                        .accent(ORANGE),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.threshold, -60.0..=0.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .label("THRESHOLD")
+                                        .default_value(-18.)
+                                        .formatter(|v| format!("{v:.1} dB")),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.ratio, 1.0..=20.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .logarithmic()
+                                        .label("RATIO")
+                                        .default_value(1.)
+                                        .formatter(|v| format!("{v:.1}:1")),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.attack, 0.1..=100.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .logarithmic()
+                                        .label("ATTACK")
+                                        .default_value(10.)
+                                        .formatter(milliseconds),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.release, 10.0..=1000.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .logarithmic()
+                                        .label("RELEASE")
+                                        .default_value(100.)
+                                        .formatter(milliseconds),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.makeup, 0.0..=18.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .label("MAKEUP")
+                                        .default_value(0.)
+                                        .formatter(|v| format!("+{v:.1} dB")),
+                                );
+                            });
+                        });
+                });
+                ui.add_space(10.);
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.;
+                    Module::new("TONE")
+                        .id_salt("fx-tone")
+                        .radius(16.)
+                        .header(|ui| {
+                            ui.add(
+                                IconButton::toggle(&mut s.polarity, Icon::Phase)
+                                    .diameter(26.)
+                                    .accent(TEAL)
+                                    .tooltip("Invert polarity"),
+                            );
+                        })
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Knob::new(&mut s.tune, -12.0..=12.0)
+                                        .diameter(D)
+                                        .bipolar()
+                                        .arc(true)
+                                        .label("TUNING")
+                                        .accent(Accent::VIOLET)
+                                        .default_value(0.)
+                                        .range_labels("-12", "+12")
+                                        .formatter(|v| format!("{v:+.1} st")),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.decay, 0.05..=1.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .label("DECAY")
+                                        .accent(Accent::VIOLET)
+                                        .default_value(1.)
+                                        .formatter(percent),
+                                );
+                                ui.add(
+                                    Knob::new(&mut s.room, 0.0..=1.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .label("ROOM SEND")
+                                        .accent(Accent::VIOLET)
+                                        .formatter(percent),
+                                );
+                            });
+                        });
+                    Module::new("ROOM")
+                        .id_salt("fx-room")
+                        .radius(16.)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    Knob::new(&mut self.project.room_decay, 0.1..=10.0)
+                                        .diameter(D)
+                                        .arc(true)
+                                        .logarithmic()
+                                        .label("DECAY")
+                                        .accent(Accent::VIOLET)
+                                        .formatter(|v| format!("{v:.1} s")),
+                                );
+                                ui.add_space(6.);
+                                ui.vertical(|ui| {
+                                    ui.add_space(12.);
+                                    apply = ui
+                                        .add(PillButton::new("APPLY SOUND EDITS").accent(ORANGE))
+                                        .clicked();
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            crug::Led::new(if dirty { 1. } else { 0. })
+                                                .color(ORANGE),
+                                        );
+                                        crug::caption(
+                                            ui,
+                                            if dirty { "EDITS PENDING" } else { "UP TO DATE" },
+                                        );
+                                    });
+                                });
+                            });
+                        });
+                });
+                s.threshold = s.threshold.clamp(-60., 0.);
+                s.ratio = s.ratio.clamp(1., 20.);
             });
-        if before != self.project.channels[i] {
+        if before != self.project.channels[i] || before_decay != self.project.room_decay {
             self.sound_changed();
         }
-        ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Room decay");
-            if ui
-                .add(egui::Slider::new(&mut self.project.room_decay, 0.1..=10.).suffix(" s"))
-                .changed()
-            {
-                self.sound_changed();
-            }
-            if ui.button("Apply sound edits").clicked() && !self.no_audio {
-                self.prepare_sound();
-            }
-        });
+        if apply && !self.no_audio {
+            self.prepare_sound();
+        }
     }
     fn settings(&mut self, ctx: &egui::Context) {
         let mut open = self.settings;
-        egui::Window::new("Audio / MIDI / Recovery").open(&mut open).default_width(520.).show(ctx,|ui|{
-            ui.heading("Audio output");let label=self.device.and_then(|i|self.devices.get(i)).map_or("System default",String::as_str).to_string();
-            egui::ComboBox::from_id_salt("device").selected_text(label).show_ui(ui,|ui|{ui.selectable_value(&mut self.device,None,"System default");for(i,name)in self.devices.iter().enumerate(){ui.selectable_value(&mut self.device,Some(i),name);}});
-            ui.heading("MIDI input");let label=self.midi.and_then(|i|self.ports.get(i)).map_or("None",String::as_str).to_string();
-            egui::ComboBox::from_id_salt("midiport").selected_text(label).show_ui(ui,|ui|{ui.selectable_value(&mut self.midi,None,"None");for(i,name)in self.ports.iter().enumerate(){ui.selectable_value(&mut self.midi,Some(i),name);}});
-            if ui.button("Refresh devices").clicked(){self.devices=OutputHost::devices().unwrap_or_default();self.ports=soniclaw_midi::native::input_ports().unwrap_or_default();}
-            ui.label("The device's default sample rate is negotiated by Soniclaw. Internal blocks are bounded to 512 frames.");
-            if ui.button("Connect / restart audio").clicked(){self.no_audio=false;self.prepare_sound();}
-            ui.separator();ui.label("MIDI channel · 0 accepts all");if ui.add(egui::DragValue::new(&mut self.project.midi_channel).range(0..=16)).changed(){self.changed();}
-            if ui.checkbox(&mut self.project.pedal_closed_high,"CC4: high values close the hi-hat").changed(){self.changed();}
-            egui::ScrollArea::vertical().max_height(240.).show(ui,|ui|{for i in 0..LANES{ui.horizontal(|ui|{ui.label(&self.content.library.lanes[i].name);if ui.add(egui::DragValue::new(&mut self.project.midi[i]).range(0..=127)).changed(){self.changed();}});}});
-            ui.separator();
-            if ui.add_enabled(self.autosave.is_file(),egui::Button::new("Restore latest autosave")).clicked(){self.open(Some(self.autosave.clone()));}
-            ui.small("Factory-only edits autosave every 15 seconds. Save projects containing custom recordings explicitly.");
-            ui.small("Hardware latency, macOS and Windows audio require testing on the target machine.");
-        });
+        egui::Window::new("Audio / MIDI / Recovery")
+            .open(&mut open)
+            .default_width(520.)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 8.;
+                crug::caption(ui, "AUDIO OUTPUT");
+                let label = self
+                    .device
+                    .and_then(|i| self.devices.get(i))
+                    .map_or("System default", String::as_str)
+                    .to_string();
+                egui::ComboBox::from_id_salt("device")
+                    .selected_text(label)
+                    .width(320.)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.device, None, "System default");
+                        for (i, name) in self.devices.iter().enumerate() {
+                            ui.selectable_value(&mut self.device, Some(i), name);
+                        }
+                    });
+                crug::caption(ui, "MIDI INPUT");
+                let label = self
+                    .midi
+                    .and_then(|i| self.ports.get(i))
+                    .map_or("None", String::as_str)
+                    .to_string();
+                egui::ComboBox::from_id_salt("midiport")
+                    .selected_text(label)
+                    .width(320.)
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.midi, None, "None");
+                        for (i, name) in self.ports.iter().enumerate() {
+                            ui.selectable_value(&mut self.midi, Some(i), name);
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    if ui.add(PillButton::new("REFRESH DEVICES")).clicked() {
+                        self.devices = OutputHost::devices().unwrap_or_default();
+                        self.ports = soniclaw_midi::native::input_ports().unwrap_or_default();
+                    }
+                    if ui
+                        .add(PillButton::new("CONNECT / RESTART AUDIO").accent(Accent::GREEN))
+                        .clicked()
+                    {
+                        self.no_audio = false;
+                        self.prepare_sound();
+                    }
+                });
+                ui.small("The device's default sample rate is negotiated by Soniclaw. Internal blocks are bounded to 512 frames.");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let mut channel = f32::from(self.project.midi_channel);
+                    if ui
+                        .add(
+                            NumberBox::new(&mut channel, 0.0..=16.0)
+                                .label("MIDI CH")
+                                .decimals(0)
+                                .speed(0.05)
+                                .width(120.),
+                        )
+                        .changed()
+                    {
+                        self.project.midi_channel = channel.round().clamp(0., 16.) as u8;
+                        self.changed();
+                    }
+                    ui.small("0 accepts all channels");
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(Switch::new(&mut self.project.pedal_closed_high))
+                        .changed()
+                    {
+                        self.changed();
+                    }
+                    ui.label("CC4: high values close the hi-hat");
+                });
+                crug::caption(ui, "NOTE MAP");
+                egui::ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                    egui::Grid::new("midi-map")
+                        .num_columns(2)
+                        .spacing([16., 6.])
+                        .show(ui, |ui| {
+                            for i in 0..LANES {
+                                ui.label(&self.content.library.lanes[i].name);
+                                let mut note = f32::from(self.project.midi[i]);
+                                if ui
+                                    .add(
+                                        NumberBox::new(&mut note, 0.0..=127.0)
+                                            .label("NOTE")
+                                            .decimals(0)
+                                            .speed(0.1)
+                                            .width(110.),
+                                    )
+                                    .changed()
+                                {
+                                    self.project.midi[i] = note.round().clamp(0., 127.) as u8;
+                                    self.changed();
+                                }
+                                ui.end_row();
+                            }
+                        });
+                });
+                ui.separator();
+                if ui
+                    .add_enabled(
+                        self.autosave.is_file(),
+                        PillButton::new("RESTORE LATEST AUTOSAVE"),
+                    )
+                    .clicked()
+                {
+                    self.open(Some(self.autosave.clone()));
+                }
+                ui.small("Factory-only edits autosave every 15 seconds. Save projects containing custom recordings explicitly.");
+                ui.small("Hardware latency, macOS and Windows audio require testing on the target machine.");
+            });
         self.settings = open;
     }
     fn shortcuts(&mut self, ctx: &egui::Context) {
@@ -1657,6 +2557,7 @@ impl IronRoom {
 impl eframe::App for IronRoom {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        crug::set_theme(&ctx, self.theme.clone());
         ctx.request_repaint_after(Duration::from_millis(33));
         self.tick();
         self.shortcuts(&ctx);
@@ -1667,62 +2568,120 @@ impl eframe::App for IronRoom {
                 self.open(Some(path.to_path_buf()));
             }
         }
-        egui::Panel::top("transport").show(root, |ui| self.header(ui));
-        egui::Panel::bottom("footer").show(root, |ui| {
-            ui.horizontal(|ui| {
-                ui.small(&self.status);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small("SONICLAW 0.144 · NATIVE RUST");
-                    meter_ui(ui, self.master_peak, 90., 8.);
-                });
-            });
-            if let Some(job) = &self.job {
+        let pal = self.theme.palette.clone();
+        let bg = pal.background;
+        egui::Panel::top("transport")
+            .frame(panel_frame(
+                bg,
+                Margin {
+                    left: 16,
+                    right: 16,
+                    top: 12,
+                    bottom: 4,
+                },
+            ))
+            .show_separator_line(false)
+            .show(root, |ui| self.header(ui));
+        egui::Panel::bottom("footer")
+            .frame(panel_frame(bg, Margin::symmetric(18, 6)))
+            .show_separator_line(false)
+            .show(root, |ui| {
                 ui.horizontal(|ui| {
-                    ui.add(
-                        egui::ProgressBar::new(job.progress.load(Ordering::Relaxed) as f32 / 1000.)
-                            .desired_width(260.),
-                    );
-                    if ui.button("Cancel export").clicked() {
-                        job.cancel.store(true, Ordering::Release);
-                    }
+                    ui.label(RichText::new(&self.status).small().color(pal.text_dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        crug::caption(ui, "SONICLAW 0.144 · NATIVE RUST");
+                        ui.add_space(6.);
+                        ui.add(
+                            Meter::db(peak_db(self.master_peak), -60.)
+                                .horizontal()
+                                .size(Vec2::new(120., 8.)),
+                        );
+                    });
                 });
-            }
-        });
+                if let Some(job) = &self.job {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::ProgressBar::new(
+                                job.progress.load(Ordering::Relaxed) as f32 / 1000.,
+                            )
+                            .desired_width(260.)
+                            .fill(ORANGE),
+                        );
+                        if ui.add(PillButton::new("CANCEL EXPORT")).clicked() {
+                            job.cancel.store(true, Ordering::Release);
+                        }
+                    });
+                }
+            });
         egui::Panel::bottom("mixer")
+            .frame(panel_frame(
+                bg,
+                Margin {
+                    left: 16,
+                    right: 16,
+                    top: 6,
+                    bottom: 4,
+                },
+            ))
+            .show_separator_line(false)
             .resizable(true)
-            .default_size(213.)
-            .min_size(195.)
+            .default_size(296.)
+            .min_size(240.)
             .show(root, |ui| self.mixer(ui));
         egui::Panel::left("browser")
+            .frame(panel_frame(
+                bg,
+                Margin {
+                    left: 16,
+                    right: 8,
+                    top: 6,
+                    bottom: 6,
+                },
+            ))
+            .show_separator_line(false)
             .resizable(true)
-            .default_size(245.)
-            .min_size(210.)
+            .default_size(260.)
+            .min_size(220.)
             .show(root, |ui| self.browser(ui));
-        egui::CentralPanel::default().show(root, |ui| {
-            ui.horizontal(|ui| {
-                for (i, name) in ["Kit", "Drum editor", "Song", "Channel FX"]
-                    .iter()
-                    .enumerate()
-                {
-                    ui.selectable_value(&mut self.tab, i, *name);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(format!(
-                        "{} samples · 17 articulations",
-                        self.content.sample_count
-                    ));
+        egui::CentralPanel::default()
+            .frame(panel_frame(
+                bg,
+                Margin {
+                    left: 8,
+                    right: 16,
+                    top: 6,
+                    bottom: 6,
+                },
+            ))
+            .show(root, |ui| {
+                ui.horizontal(|ui| {
+                    let mut tab = self.tab;
+                    if ui
+                        .add(
+                            Segmented::new(&mut tab, &["KIT", "DRUM EDITOR", "SONG", "CHANNEL FX"])
+                                .height(32.),
+                        )
+                        .changed()
+                    {
+                        self.tab = tab;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        crug::caption(
+                            ui,
+                            &format!("{} SAMPLES · 17 ARTICULATIONS", self.content.sample_count),
+                        );
+                    });
                 });
+                ui.add_space(8.);
+                egui::ScrollArea::vertical()
+                    .id_salt("maincontent")
+                    .show(ui, |ui| match self.tab {
+                        0 => self.kit(ui),
+                        1 => self.editor(ui),
+                        2 => self.song(ui),
+                        _ => self.channel_fx(ui),
+                    });
             });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .id_salt("maincontent")
-                .show(ui, |ui| match self.tab {
-                    0 => self.kit(ui),
-                    1 => self.editor(ui),
-                    2 => self.song(ui),
-                    _ => self.channel_fx(ui),
-                });
-        });
         if self.settings {
             self.settings(&ctx);
         }
@@ -1743,26 +2702,6 @@ impl eframe::App for IronRoom {
             }
         }
     }
-}
-fn meter_ui(ui: &mut egui::Ui, peak: f32, width: f32, height: f32) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-    ui.painter()
-        .rect_filled(r, 1., Color32::from_rgb(16, 19, 22));
-    let p = if peak <= 0. {
-        0.
-    } else {
-        ((20. * peak.log10() + 60.) / 60.).clamp(0., 1.)
-    };
-    let fill = if height > width {
-        Rect::from_min_max(
-            Pos2::new(r.left(), r.bottom() - r.height() * p),
-            r.right_bottom(),
-        )
-    } else {
-        Rect::from_min_size(r.min, Vec2::new(r.width() * p, r.height()))
-    };
-    ui.painter()
-        .rect_filled(fill, 1., if peak > 0.95 { ORANGE } else { TEAL });
 }
 fn trim_history(history: &mut Vec<Project>) {
     let bytes = |p: &Project| {

@@ -11,7 +11,7 @@ exclude = ["vendor/soniclaw"]
 
 [features]
 default = ["desktop"]
-desktop = ["dep:eframe", "dep:rfd", "dep:soniclaw-device", "soniclaw-midi/native"]
+desktop = ["dep:eframe", "dep:crug", "dep:rfd", "dep:soniclaw-device", "soniclaw-midi/native"]
 
 [dependencies]
 soniclaw-core = { path = "vendor/soniclaw/crates/soniclaw-core" }
@@ -20,7 +20,8 @@ soniclaw-sampler = { path = "vendor/soniclaw/crates/soniclaw-sampler" }
 soniclaw-engine = { path = "vendor/soniclaw/crates/soniclaw-engine" }
 soniclaw-device = { path = "vendor/soniclaw/crates/soniclaw-device", optional = true }
 soniclaw-midi = { path = "vendor/soniclaw/crates/soniclaw-midi" }
-eframe = { version = "=0.36.1", default-features = false, features = ["accesskit", "glow", "x11", "default_fonts"], optional = true }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "glow", "x11", "default_fonts"], optional = true }
+crug = { path = "../crug", optional = true }
 rfd = { version = "=0.15.4", default-features = false, features = ["xdg-portal", "async-std"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
