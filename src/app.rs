@@ -105,6 +105,24 @@ fn milliseconds(v: f32) -> String {
         format!("{v:.1} ms")
     }
 }
+/// Paints `text` on one line, cut with "…" to fit `width`. Returns true if it was cut.
+fn text_elided(
+    p: &egui::Painter,
+    pos: Pos2,
+    align: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+) -> bool {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    let galley = p.layout_job(job);
+    let cut = galley.elided;
+    let rect = align.anchor_size(pos, galley.size());
+    p.galley(rect.min, galley, color);
+    cut
+}
 fn panel_frame(fill: Color32, margin: Margin) -> egui::Frame {
     egui::Frame::new().fill(fill).inner_margin(margin)
 }
@@ -969,7 +987,9 @@ impl IronRoom {
                             } else if response.hovered() {
                                 p.rect_filled(r, 6., alpha(pal.text, 0.05));
                             }
-                            p.text(
+                            let width = r.width() - 20.;
+                            let cut = text_elided(
+                                p,
                                 r.left_top() + Vec2::new(12., 7.),
                                 Align2::LEFT_TOP,
                                 &g.name,
@@ -979,18 +999,26 @@ impl IronRoom {
                                 } else {
                                     pal.text
                                 },
+                                width,
                             );
-                            p.text(
+                            text_elided(
+                                p,
                                 r.left_bottom() + Vec2::new(12., -6.),
                                 Align2::LEFT_BOTTOM,
-                                format!("{} · {} · {} bars", g.family, g.signature, g.bars),
+                                &format!("{} · {} · {} bars", g.family, g.signature, g.bars),
                                 FontId::proportional(10.5),
                                 if selected {
                                     alpha(pal.accent, 0.9)
                                 } else {
                                     pal.text_dim
                                 },
+                                width,
                             );
+                            let response = if cut {
+                                response.on_hover_text(&g.name)
+                            } else {
+                                response
+                            };
                             if response.clicked() {
                                 self.groove = Some(i);
                             }
@@ -1834,14 +1862,18 @@ impl IronRoom {
                         FontId::monospace(16.),
                         pal.accent,
                     );
-                    let (t, _) = ui.allocate_exact_size(Vec2::new(260., 24.), Sense::hover());
-                    ui.painter().text(
+                    let (t, label) = ui.allocate_exact_size(Vec2::new(260., 24.), Sense::hover());
+                    if text_elided(
+                        ui.painter(),
                         t.left_center(),
                         Align2::LEFT_CENTER,
                         &name,
                         FontId::proportional(13.),
                         pal.text,
-                    );
+                        t.width(),
+                    ) {
+                        label.on_hover_text(&name);
+                    }
                     let mut repeats = clip.repeats as f32;
                     if ui
                         .add(
@@ -1943,11 +1975,12 @@ impl IronRoom {
             .show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.;
+                    let mut height: f32 = 0.;
                     for i in 0..CHANNELS {
-                        self.strip(ui, i, fader);
+                        height = height.max(self.strip(ui, i, fader));
                     }
                     ui.add_space(4.);
-                    self.master_strip(ui, fader);
+                    self.master_strip(ui, fader, height);
                 });
             });
     }
@@ -1982,13 +2015,14 @@ impl IronRoom {
         );
         response
     }
-    fn strip(&mut self, ui: &mut egui::Ui, i: usize, fader: f32) {
+    /// Draws one channel strip and returns its outer height.
+    fn strip(&mut self, ui: &mut egui::Ui, i: usize, fader: f32) -> f32 {
         let color = CHANNEL_COLORS[i];
         let selected = self.selected_channel == i;
         let name = self.content.library.channels[i].name.clone();
         let level = peak_db(self.peaks[i]);
         let (mut changed, mut sound, mut select) = (false, false, false);
-        Module::new("")
+        let height = Module::new("")
             .id_salt(("strip", i))
             .radius(14.)
             .margin(Margin::symmetric(3, 8))
@@ -2058,7 +2092,10 @@ impl IronRoom {
                     }
                     select = Self::name_plate(ui, &name, color, selected).clicked();
                 });
-            });
+            })
+            .response
+            .rect
+            .height();
         if select {
             self.selected_channel = i;
         }
@@ -2067,8 +2104,10 @@ impl IronRoom {
         } else if changed {
             self.changed();
         }
+        height
     }
-    fn master_strip(&mut self, ui: &mut egui::Ui, fader: f32) {
+    /// The master strip, laid out to the same outer `height` as the channel strips.
+    fn master_strip(&mut self, ui: &mut egui::Ui, fader: f32, height: f32) {
         let level = peak_db(self.master_peak);
         let mut preset = self.mix_name;
         let (mut changed, mut pick) = (false, false);
@@ -2076,7 +2115,9 @@ impl IronRoom {
             .id_salt("master-strip")
             .radius(14.)
             .margin(Margin::symmetric(3, 8))
+            .min_size(Vec2::new(0., height))
             .show(ui, |ui| {
+                let top = ui.min_rect().top();
                 ui.set_width(104.);
                 ui.spacing_mut().item_spacing = Vec2::new(2., 5.);
                 ui.vertical_centered(|ui| {
@@ -2112,11 +2153,20 @@ impl IronRoom {
                             .changed();
                     });
                     let mut db = to_db(self.project.master);
+                    // Give the fader whatever is left so the name plate lines up with
+                    // the channel strips: inner height minus what's used, the plate
+                    // and two gaps.
+                    let used = ui.min_rect().bottom() - top;
+                    let fader = if height > 0. {
+                        (height - 16. - used - 24. - 10.).max(60.)
+                    } else {
+                        (fader - 13.).max(80.)
+                    };
                     if ui
                         .add(
                             LevelFader::new(&mut db, -60.0..=3.5)
                                 .levels(level, level)
-                                .height((fader - 13.).max(80.))
+                                .height(fader)
                                 .marks(&[0., -12., -24., -48.])
                                 .colors([(0.0, Accent::GREEN), (0.85, YELLOW), (1.0, Accent::RED)])
                                 .default_value(0.),
