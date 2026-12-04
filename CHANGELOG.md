@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Reskinned the desktop UI with crug's skeuomorphic controls: machined modules, a backlit transport readout, skinned performance pads with strike-height velocity, a colour-coded drum grid, meter-faders in the mixer, and EQ/dynamics/tone modules with a compressor curve in Channel FX.
+- Kit tab: a playable drum kit seen from above, behind the throne (default view, pads one click away). Snare rim and shell, hi-hat edge/middle/bell and pedal, and ride bell have their own articulations; pieces light up on hits and during playback.
 - Updated eframe to 0.38 (required by crug). crug is a path dependency at `../crug`.
 
 ## 0.1.0 — 2026-11-21

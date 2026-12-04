@@ -198,6 +198,10 @@ pub struct IronRoom {
     smoke_frames: u32,
     theme: crug::Theme,
     flash: [f32; LANES],
+    /// Kit tab view: 0 = drum kit illustration, 1 = pads.
+    kit_view: usize,
+    /// Visible height of the tab area, so the kit illustration fits without scrolling.
+    content_height: f32,
 }
 impl IronRoom {
     pub fn new(
@@ -269,6 +273,8 @@ impl IronRoom {
             smoke_frames: 0,
             theme,
             flash: [0.; LANES],
+            kit_view: 0,
+            content_height: 400.,
         };
         if no_audio {
             app.status = "Offline editing · WAV and MIDI export available".into();
@@ -1053,33 +1059,41 @@ impl IronRoom {
     }
     fn kit(&mut self, ui: &mut egui::Ui) {
         let pal = self.theme.palette.clone();
+        let view = std::cell::Cell::new(self.kit_view);
+        let kit = std::cell::Cell::new(self.kit_name);
         Module::new("THE LIVE ROOM")
             .id_salt("kit")
             .radius(20.)
             .header(|ui| {
-                crug::caption(ui, "SALAMANDER · ACOUSTIC");
+                let mut v = view.get();
+                if ui
+                    .add(
+                        Segmented::new(&mut v, &["DRUM KIT", "PADS"])
+                            .height(28.)
+                            .segment_width(86.),
+                    )
+                    .changed()
+                {
+                    view.set(v);
+                }
+                ui.add_space(6.);
+                let mut k = kit.get();
+                if ui
+                    .add(
+                        Selector::new(&mut k, &KIT_NAMES)
+                            .caption("KIT")
+                            .size(Vec2::new(190., 40.)),
+                    )
+                    .changed()
+                {
+                    kit.set(k);
+                }
             })
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    let mut kit = self.kit_name;
-                    if ui
-                        .add(
-                            Selector::new(&mut kit, &KIT_NAMES)
-                                .caption("KIT")
-                                .size(Vec2::new(200., 58.)),
-                        )
-                        .changed()
-                    {
-                        self.checkpoint();
-                        self.kit_name = kit;
-                        self.project.kit(kit);
-                        self.sound_changed();
-                        if !self.no_audio {
-                            self.prepare_sound();
-                        }
-                    }
-                    ui.add_space(8.);
+                if view.get() == 0 {
+                    self.kit_image(ui);
+                } else {
                     ui.label(
                         RichText::new(
                             "Strike a pad — higher on the pad plays louder — or press the letter \
@@ -1087,12 +1101,55 @@ impl IronRoom {
                         )
                         .color(pal.text_dim),
                     );
-                });
-                ui.add_space(10.);
-                self.pads(ui);
+                    ui.add_space(8.);
+                    self.pads(ui);
+                }
             });
+        self.kit_view = view.get();
+        if kit.get() != self.kit_name {
+            self.checkpoint();
+            self.kit_name = kit.get();
+            self.project.kit(self.kit_name);
+            self.sound_changed();
+            if !self.no_audio {
+                self.prepare_sound();
+            }
+        }
         ui.add_space(10.);
         self.articulation(ui);
+    }
+    /// The playable kit illustration.
+    fn kit_image(&mut self, ui: &mut egui::Ui) {
+        let mut lit = [0.; LANES];
+        for (i, l) in lit.iter_mut().enumerate() {
+            let ch = self.content.channel_index(i);
+            *l = self.flash[i].max((self.peaks[ch] * 0.7).min(0.6));
+        }
+        let width = ui.available_width();
+        // The title row and module margins take ~72 pt of the visible area.
+        let height = (self.content_height - 72.).clamp(240., width * 0.56);
+        let size = Vec2::new(width, height);
+        let lanes = &self.content.library.lanes;
+        let midi = self.project.midi;
+        let hit = crate::kit_view::show(
+            ui,
+            size,
+            &lit,
+            "Click to play  ·  rim, bell, cymbal edge and hi-hat pedal have their own sounds  ·  \
+             Shift for softer",
+            |i| {
+                format!(
+                    "{}   ·   key {}   ·   MIDI {}",
+                    lanes[i].name,
+                    lanes[i].key.to_uppercase(),
+                    midi[i]
+                )
+            },
+            |i| CHANNEL_COLORS[self.content.channel_index(i)],
+        );
+        if let Some((lane, velocity)) = hit {
+            self.trigger(lane, velocity);
+        }
     }
     fn pads(&mut self, ui: &mut egui::Ui) {
         let theme = self.theme.clone();
@@ -1110,7 +1167,16 @@ impl IronRoom {
             Sense::hover(),
         );
         let shift = ui.input(|i| i.modifiers.shift);
-        let pressed = ui.input(|i| i.pointer.any_pressed());
+        // Where a press started this frame. Using the press origin rather than
+        // "button held" catches trackpad taps whose press and release arrive
+        // in the same frame.
+        let press = ui.input(|i| {
+            if i.pointer.any_pressed() {
+                i.pointer.press_origin()
+            } else {
+                None
+            }
+        });
         let mut hit = None;
         for i in 0..LANES {
             let (c, r) = (i % cols, i / cols);
@@ -1120,11 +1186,9 @@ impl IronRoom {
             );
             let response = ui.interact(pr, ui.scope_id().with(("pad", i)), Sense::click());
             let down = response.is_pointer_button_down_on();
-            if down && pressed {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    let v = (1. - (pos.y - pr.top()) / pr.height()).clamp(0.05, 1.);
-                    hit = Some((i, if shift { 55 } else { (36. + 91. * v) as u8 }));
-                }
+            if let Some(pos) = press.filter(|p| pr.contains(*p) && response.contains_pointer()) {
+                let v = (1. - (pos.y - pr.top()) / pr.height()).clamp(0.05, 1.);
+                hit = Some((i, if shift { 55 } else { (36. + 91. * v) as u8 }));
             }
             if !ui.is_rect_visible(pr) {
                 continue;
@@ -2723,6 +2787,7 @@ impl eframe::App for IronRoom {
                     });
                 });
                 ui.add_space(8.);
+                self.content_height = ui.available_height();
                 egui::ScrollArea::vertical()
                     .id_salt("maincontent")
                     .show(ui, |ui| match self.tab {
