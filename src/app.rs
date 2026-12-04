@@ -202,6 +202,8 @@ pub struct IronRoom {
     kit_view: usize,
     /// Visible height of the tab area, so the kit illustration fits without scrolling.
     content_height: f32,
+    /// The kit picture, decoded on first use (or why it couldn't be).
+    kit_photo: Option<std::result::Result<egui::TextureHandle, String>>,
 }
 impl IronRoom {
     pub fn new(
@@ -275,6 +277,7 @@ impl IronRoom {
             flash: [0.; LANES],
             kit_view: 0,
             content_height: 400.,
+            kit_photo: None,
         };
         if no_audio {
             app.status = "Offline editing · WAV and MIDI export available".into();
@@ -1118,8 +1121,26 @@ impl IronRoom {
         ui.add_space(10.);
         self.articulation(ui);
     }
-    /// The playable kit illustration.
+    /// The playable kit picture.
     fn kit_image(&mut self, ui: &mut egui::Ui) {
+        if self.kit_photo.is_none() {
+            self.kit_photo = Some(crate::kit_view::load(ui.ctx(), &self.content.root));
+        }
+        let texture = match self.kit_photo.clone() {
+            Some(Ok(texture)) => texture,
+            Some(Err(error)) => {
+                ui.label(
+                    RichText::new(format!(
+                        "Couldn't load the kit picture ({error}). Showing the pads instead."
+                    ))
+                    .color(Accent::RED),
+                );
+                ui.add_space(8.);
+                self.pads(ui);
+                return;
+            }
+            None => return,
+        };
         let mut lit = [0.; LANES];
         for (i, l) in lit.iter_mut().enumerate() {
             let ch = self.content.channel_index(i);
@@ -1127,13 +1148,13 @@ impl IronRoom {
         }
         let width = ui.available_width();
         // The title row and module margins take ~72 pt of the visible area.
-        let height = (self.content_height - 72.).clamp(240., width * 0.56);
-        let size = Vec2::new(width, height);
+        let height = (self.content_height - 72.).clamp(240., width * crate::kit_view::ASPECT);
         let lanes = &self.content.library.lanes;
         let midi = self.project.midi;
         let hit = crate::kit_view::show(
             ui,
-            size,
+            &texture,
+            Vec2::new(width, height),
             &lit,
             "Click to play  ·  rim, bell, cymbal edge and hi-hat pedal have their own sounds  ·  \
              Shift for softer",
@@ -1167,16 +1188,7 @@ impl IronRoom {
             Sense::hover(),
         );
         let shift = ui.input(|i| i.modifiers.shift);
-        // Where a press started this frame. Using the press origin rather than
-        // "button held" catches trackpad taps whose press and release arrive
-        // in the same frame.
-        let press = ui.input(|i| {
-            if i.pointer.any_pressed() {
-                i.pointer.press_origin()
-            } else {
-                None
-            }
-        });
+        let press = crate::kit_view::press_position(ui);
         let mut hit = None;
         for i in 0..LANES {
             let (c, r) = (i % cols, i / cols);

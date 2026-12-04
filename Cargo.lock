@@ -1683,6 +1683,7 @@ dependencies = [
  "crug",
  "eframe",
  "hound",
+ "image",
  "rfd",
  "rtrb",
  "serde",
