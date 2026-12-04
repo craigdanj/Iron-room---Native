@@ -22,7 +22,7 @@ This release is a **standalone application**. It does not yet provide VST3/AU/CL
 
 ## Build and run
 
-Install Rust **1.100 or later** and the native compiler tools for your platform. Soniclaw source is included under `vendor/soniclaw`; first builds still need internet access to download locked Cargo dependencies. Build from this directory:
+Install Rust **1.100 or later** and the native compiler tools for your platform. Soniclaw source is included under `vendor/soniclaw`; first builds still need internet access to download locked Cargo dependencies. The desktop UI uses the [crug](https://github.com/craigdanj/crug) widget library as a path dependency, so keep a `crug` checkout next to this folder (`../crug`). Build from this directory:
 
 ```sh
 cargo build --release --locked

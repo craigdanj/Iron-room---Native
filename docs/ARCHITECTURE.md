@@ -2,7 +2,7 @@
 
 ## Soniclaw integration
 
-The application directly uses `soniclaw-core` processor/buffer/MIDI contracts, `soniclaw-sampler::MultiSampler` for fixed voice playback and round robins, `soniclaw-dsp` sinc interpolation/EQ/compressors/reverb/limiter, `soniclaw-engine` for device hosting, `soniclaw-device::OutputHost` for native audio, and `soniclaw-midi` input/SMF validation. The UI is native egui/eframe, not HTML. Symphonia decodes the original MP3s and imported files off the audio callback.
+The application directly uses `soniclaw-core` processor/buffer/MIDI contracts, `soniclaw-sampler::MultiSampler` for fixed voice playback and round robins, `soniclaw-dsp` sinc interpolation/EQ/compressors/reverb/limiter, `soniclaw-engine` for device hosting, `soniclaw-device::OutputHost` for native audio, and `soniclaw-midi` input/SMF validation. The UI is native egui/eframe, not HTML, drawn with [crug](https://github.com/craigdanj/crug) skinnable audio controls (skeuomorphic skin, graphite palette with the Iron Room copper accent). Symphonia decodes the original MP3s and imported files off the audio callback.
 
 `content` validates and decodes the factory manifest. `model` owns projects, validation and flattened schedules. `engine` implements the shared live/offline processor and bounded control queues. `export` writes streamed WAV and SMF. `app` owns UI, history, lifecycle, device selection and workers. `main` dispatches desktop/headless operations.
 

@@ -6,6 +6,7 @@ The application is an independent Rust/Soniclaw port of Iron Room. No JUCE sourc
 - **Salamander Drumkit:** Alexander Holm / Rytmenpinne, CC BY-SA 3.0 Unported. Included recordings come unchanged from the existing Iron Room distribution, which trimmed/encoded the upstream recordings to MP3. Retain `assets/SAMPLE-LICENSE` and `assets/SAMPLE-README.md` with derived sample distributions. Upstream: https://github.com/studiorack/salamander-drumkit.
 - **Original programmed grooves:** from Iron Room's existing MIT source; not commercial MIDI packs.
 - **egui / eframe:** MIT OR Apache-2.0.
+- **crug:** MIT.
 - **CPAL / midir:** Apache-2.0 / MIT respectively, through Soniclaw.
 - **Symphonia:** MPL-2.0. This application uses the unmodified dependency to decode MP3/WAV/FLAC/AIFF; source is obtainable from the exact versions in Cargo.lock, https://github.com/pdeljanov/Symphonia.
 - **rfd:** MIT.
